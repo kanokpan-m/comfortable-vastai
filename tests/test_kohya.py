@@ -152,6 +152,19 @@ class OptionsAndCommand(unittest.TestCase):
         self.assertIn("lycoris.kohya", lokr)
         self.assertEqual(lokr[lokr.index("--network_args") + 1:][:2], ["factor=8", "algo=lokr"])
 
+    def test_text_encoders_only_when_asked(self):
+        self.assertIsNone(kohya.train_options({}, bundle=True)["text_encoder_lr"])
+        on = kohya.train_options({"text_encoder": True, "learning_rate": 2e-4}, bundle=True)
+        self.assertEqual(on["text_encoder_lr"], 2e-5)
+        cmd = kohya.command("m", "t", "o", "n", on)
+        pairs = dict(zip(cmd, cmd[1:]))
+        self.assertNotIn("--network_train_unet_only", cmd)
+        self.assertEqual((pairs["--unet_lr"], pairs["--text_encoder_lr"], pairs["--learning_rate"]), ("0.0002", "2e-05", "0.0002"))
+        self.assertEqual(kohya.train_options({"text_encoder_lr": 1e-5})["text_encoder_lr"], 1e-5)
+        self.assertIsNone(kohya.train_options({"text_encoder": False})["text_encoder_lr"])
+        with self.assertRaises(ValueError):
+            kohya.train_options({"text_encoder": "yes"})
+
     def test_ema_merges_step_files_oldest_first_without_the_final_twice(self):
         cmd = kohya.ema_command(Path("/r"), "yue", 1000, 250, 0.2)
         files = [c for c in cmd if c.endswith(".safetensors")]

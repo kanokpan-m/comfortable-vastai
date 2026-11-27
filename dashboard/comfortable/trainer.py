@@ -259,7 +259,7 @@ def kohya_run(req, ds, fid, taken=(), opts=None):
             "pictures": ds.get("pictures", len(ds.get("items") or [])), "model": str(req.get("model") or "").strip(),
             "trigger": str(req.get("trigger") or ds.get("trigger") or "").strip(), "name": out, "output": out, "family": fid,
             **{k: o[k] for k in ("steps", "rank", "alpha", "learning_rate", "batch_size", "network", "network_args", "optimizer",
-                                 "lr_scheduler", "lr_warmup", "max_token_length", "save_every", "ema", "loss", "seed")}}
+                                 "lr_scheduler", "lr_warmup", "max_token_length", "save_every", "sample_every", "ema", "loss", "seed", "text_encoder_lr")}}
 
 
 def _views_to_steps(req, samples, batch_size):

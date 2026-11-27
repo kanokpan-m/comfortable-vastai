@@ -286,20 +286,35 @@ def train_options(req, bundle=False):
     o["validate_every"] = _clamp(req.get("validate_every") or o["save_every"] or 200, int, 1, o["steps"])
     o["sample_every"] = _clamp(req.get("sample_every") or 0, int, 0, o["steps"])
     o["gradient_checkpointing"] = req.get("gradient_checkpointing", True) is not False
+    # Text encoders too (both of SDXL's, one rate): off unless asked. `text_encoder: true` trains them at 2e-5,
+    # the rate of the Yue v2 run that scored best on small details on Amanatsu v2 (report, addendum);
+    # `text_encoder_lr` sets another rate and turns them on.
+    te_lr, te = req.get("text_encoder_lr"), req.get("text_encoder")
+    if te_lr not in (None, "", 0):
+        o["text_encoder_lr"] = _clamp(te_lr, float, 1e-8, 1.0)
+    elif te is True:
+        o["text_encoder_lr"] = 2e-5
+    elif te not in (None, False):
+        raise ValueError("text_encoder is true or false")
+    else:
+        o["text_encoder_lr"] = None
     o["seed"] = _clamp(req.get("seed") or int(time.time()) % 2 ** 31, int, 0, 2 ** 31 - 1)
     return o
 
 
 def command(model_path, toml_path, out_dir, name, o, *, pred=None, sample_prompts=None, validation=False, comment=None):
-    """The training command: UNet only, cached latents, bf16, SDPA, min-SNR 5 (or debiased estimation, never
-    both), with run control on, from the checked options `o` (train_options)."""
+    """The training command: UNet only (or the text encoders too, at their own rate, when `text_encoder_lr` is
+    set), cached latents, bf16, SDPA, min-SNR 5 (or debiased estimation, never both), with run control on, from
+    the checked options `o` (train_options)."""
     pred = pred or {"type": "epsilon", "zsnr": False}
     warm = o["lr_warmup"]
     cmd = [str(VENV / "bin" / "accelerate"), "launch", "--num_cpu_threads_per_process", "4", "sdxl_train_network.py",
            "--pretrained_model_name_or_path", str(model_path), "--dataset_config", str(toml_path),
            "--output_dir", str(out_dir), "--output_name", name, "--save_model_as", "safetensors",
            "--network_module", NETWORKS[o["network"]][0], "--network_dim", str(o["rank"]), "--network_alpha", _num(o["alpha"]),
-           "--network_train_unet_only", "--learning_rate", repr(float(o["learning_rate"])), "--optimizer_type", o["optimizer"],
+           *(["--unet_lr", repr(float(o["learning_rate"])), "--text_encoder_lr", repr(float(o["text_encoder_lr"]))]
+             if o.get("text_encoder_lr") else ["--network_train_unet_only"]),
+           "--learning_rate", repr(float(o["learning_rate"])), "--optimizer_type", o["optimizer"],
            "--lr_scheduler", o["lr_scheduler"], "--lr_warmup_steps", repr(warm) if isinstance(warm, float) else str(warm),
            "--max_train_steps", str(o["steps"]), "--mixed_precision", "bf16", "--save_precision", "fp16", "--sdpa",
            "--cache_latents", "--no_half_vae", "--seed", str(o["seed"]), "--run_control"]

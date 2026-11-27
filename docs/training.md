@@ -110,12 +110,13 @@ One sd-scripts run at a time; ComfyUI's models are unloaded first so the GPU is 
 | `validate_every` | | `save_every` or 200 | Validation loss every N steps, when the bundle has a validation block. sd-scripts also validates at every epoch end |
 | `sample_every` | 0 | 0 | Sample pictures every N steps from the bundle's prompts |
 | `gradient_checkpointing` | true | true | |
+| `text_encoder`, `text_encoder_lr` | off | off | Train both text encoders too: `text_encoder: true` at 2e-5 (the Yue v2 run's rate), or `text_encoder_lr` for another rate. The UNet keeps `learning_rate` |
 | `seed` | from the clock | from the clock | |
 | `prediction` | | | `epsilon` or `v` (the older `v_pred: true/false` still works); see below |
 | `bundle_sha256`, `manifest_sha256` | | pins | Refused if the bundle or its manifest differs |
 | `general`, `subsets`, `validation` | | | Changes for this run only: `general` (caption options for every subset), `subsets` (`{name: options}`; `num_repeats: 0` leaves a subset out), `validation: false` |
 
-Always the same: UNet only, bf16 with fp16 files, SDPA, latents cached in memory (nothing is written
+Always the same: UNet only unless `text_encoder` is on, bf16 with fp16 files, SDPA, latents cached in memory (nothing is written
 into the dataset), text-encoder outputs not cached (with caching, shuffling or tag dropout would stop
 the run with an error, notes §1), `flip_aug` off, buckets in the pictures' own shape and never
 enlarged (`bucket_no_upscale`; `min/max_bucket_reso` would be ignored with it, so they are not
