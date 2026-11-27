@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # /// script
 # requires-python = ">=3.10"
-# dependencies = ["mcp>=2.3,<3", "requests>=2.31", "aiohttp>=3.9"]
+# dependencies = ["mcp>=2.3,<3", "requests>=2.31", "aiohttp>=3.9", "pillow>=10"]
 # ///
 """Comfortable hub: your phone's way in. Runs on your PC for now (a small always-on server later).
 
@@ -15,6 +15,8 @@ On the phone open http://<this PC>:17880 (same Wi-Fi; with Tailscale on both, fr
   - Your instances with their cost so far; connect, stop, start, destroy (each after a confirmation).
   - Everything else is the Comfortable dashboard of the connected instance, passed through an SSH
     tunnel, so the phone never needs the instance's portal address or token.
+  - Review: LoRA datasets on this PC (tools/lora_review.py), browsed, culled, re-tagged and approved
+    before training, with no GPU running. Add a folder that holds datasets with --review-dir.
 Renting, stopping and destroying go through the MCP server's code and rules (tools/comfortable_mcp.py):
 only offers shown here in the last 30 minutes, re-checked before renting. The PIN lives hashed in
 ~/.comfortable/hub.json; five wrong tries lock sign-in for a while.
@@ -29,6 +31,7 @@ import ipaddress
 import json
 import mimetypes
 import os
+import re
 import secrets
 import socket
 import sys
@@ -74,6 +77,21 @@ def _load_mcp():
 
 M = _load_mcp()
 cli = M.cli
+
+
+def _load_review():
+    """tools/lora_review.py, loaded by path like the MCP server."""
+    if "lora_review" in sys.modules:
+        return sys.modules["lora_review"]
+    path = Path(__file__).resolve().parent / "lora_review.py"
+    spec = importlib.util.spec_from_file_location("lora_review", path)
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules["lora_review"] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+R = _load_review()
 
 
 # ---- config and PIN -------------------------------------------------------------------------------
@@ -212,7 +230,7 @@ class Hub:
                 r = await M.wait_for_instance(Progress(self), iid, timeout_seconds=60, benchmark=True)
                 if r["state"] != "waiting":
                     break
-            if r["state"] == "failed":
+            if r["state"] != "ready":  # failed, or stopped with nothing starting it
                 t.update(state="failed", phase=r.get("reason") or "It didn't start", advice=r.get("advice"))
                 return
             t.update(state="installing", phase="Connected; setting up your models", host_health=r.get("host_health"),
@@ -537,6 +555,135 @@ async def dismiss_task(request):
     return web.json_response({"ok": True})
 
 
+# ---- HTTP: LoRA dataset review (tools/lora_review.py) ------------------------------------------------------
+class Review:
+    """The datasets under the review folders (hub.json "review_dirs", COMFORTABLE_REVIEW_DIRS)."""
+
+    def __init__(self, dirs, cache):
+        self.dirs = [Path(d).expanduser() for d in dirs if d]
+        self.cache = Path(cache)
+        self.found = (0.0, {})
+
+    def datasets(self, fresh=False):
+        when, found = self.found
+        if fresh or time.time() - when > 10:
+            found = R.find_datasets(self.dirs)
+            self.found = (time.time(), found)
+        return found
+
+    def get(self, ds_id):
+        root = self.datasets().get(ds_id) or self.datasets(fresh=True).get(ds_id)
+        if not root:
+            raise R.ReviewError(f"No dataset {ds_id!r} in the review folders")
+        return R.Dataset(root, ds_id)
+
+
+def review_dirs(cfg):
+    env = [d for d in (os.environ.get("COMFORTABLE_REVIEW_DIRS") or "").split(os.pathsep) if d]
+    return env + [d for d in cfg.get("review_dirs") or [] if d not in env]
+
+
+def who(request):
+    """Who decided, for the log: the address and whether it was a phone."""
+    ua = request.headers.get("User-Agent", "")
+    return f"{request.remote or '?'} {'phone' if re.search(r'Mobile|Android|iPhone|iPad', ua) else 'pc'}"
+
+
+def _review_call(fn):
+    async def handler(request):
+        try:
+            return await fn(request)
+        except R.ReviewError as exc:
+            return jerr(str(exc), 400)
+    return handler
+
+
+def _ds(request):
+    return request.app["review"].get(request.query.get("d", ""))
+
+
+async def review_datasets(request):
+    rv = request.app["review"]
+
+    def run():
+        out = []
+        for ds_id, root in sorted(rv.datasets(fresh=True).items()):
+            try:
+                ds = R.Dataset(root, ds_id)
+            except R.ReviewError as exc:
+                out.append({"id": ds_id, "root": str(root), "error": str(exc)})
+                continue
+            st = ds.state()
+            out.append({"id": ds_id, "name": ds.name, "root": str(root), "pictures": len(ds.items),
+                        "hero": ds.manifest.get("hero"), "decided": len(st["decisions"]),
+                        "rejected": len([s for s in st["decisions"].values() if s == "reject"]),
+                        "approval": R._json(ds.approval_file)})
+        return {"dirs": [str(d) for d in rv.dirs], "datasets": out}
+    return web.json_response(await asyncio.to_thread(run))
+
+
+async def review_items(request):
+    return web.json_response(await asyncio.to_thread(lambda: _ds(request).listing()))
+
+
+async def review_card(request):
+    return web.json_response(await asyncio.to_thread(lambda: _ds(request).card(request.query.get("name", ""))))
+
+
+async def review_picture(request):
+    """?d=&name=&kind= picture (the training picture), thumb (a small WebP made on this PC), render, ids or
+    openpose_picture (the raw passes). Only files the dataset lists are served."""
+    q = request.query
+    kind = q.get("kind", "picture")
+    rv = request.app["review"]
+
+    def find():
+        ds = _ds(request)
+        if kind in ("picture", "thumb"):
+            p = ds.picture_path(q.get("name", ""))
+            if kind == "thumb":
+                size = int(q["size"]) if q.get("size") in ("256", "384", "512") else 384
+                p = R.thumbnail(p, rv.cache, size) or p
+            return p
+        p = ds.raw_file(q.get("name", ""), "picture" if kind == "render" else kind)
+        if p and kind == "ids":
+            p = R.ids_colored(p, rv.cache) or p
+        return p
+    path = await asyncio.to_thread(find)
+    if not path or not Path(path).is_file():
+        return jerr("Not found", 404)
+    return web.FileResponse(path, headers={"Cache-Control": "private, max-age=3600",
+                                           "Content-Type": mimetypes.guess_type(str(path))[0] or "application/octet-stream"})
+
+
+async def review_decide(request):
+    b = await body_of(request)
+    return web.json_response(await asyncio.to_thread(lambda: _ds(request).decide(b.get("names"), b.get("state"), who(request))))
+
+
+async def review_caption(request):
+    b = await body_of(request)
+    return web.json_response(await asyncio.to_thread(
+        lambda: _ds(request).edit_caption(str(b.get("name") or ""), b.get("parts"), b.get("unlock_fixed") is True, who(request))))
+
+
+async def review_status(request):
+    return web.json_response(await asyncio.to_thread(lambda: _ds(request).status()))
+
+
+async def review_approve(request):
+    b = await body_of(request)
+    if b.get("confirm") is not True:
+        return jerr("Approving needs your confirmation", 400)
+    ds = await asyncio.to_thread(_ds, request)
+    expected = b.get("bundle_sha256")
+    if not expected:
+        return jerr("bundle_sha256 is needed: approve the bundle the dialog showed", 400)
+    if (await asyncio.to_thread(ds.status))["bundle_sha256"] != expected:
+        return jerr("The dataset changed since this dialog opened: look again", 409, refresh=True)
+    return web.json_response(await asyncio.to_thread(ds.approve, who(request), expected))
+
+
 # ---- HTTP: pass-through to the connected instance ------------------------------------------------------------
 def _conn_for(kind):
     conn = M.STATE.get("conn")
@@ -669,6 +816,15 @@ def make_app(cfg):
     r.add_post("/hub/task/dismiss", dismiss_task)
     r.add_get("/hub/backups", backups)
     r.add_get("/hub/backups/file", backup_file)
+    app["review"] = Review(review_dirs(cfg), HOME / "review-thumbs")
+    r.add_get("/hub/review/datasets", _review_call(review_datasets))
+    r.add_get("/hub/review/items", _review_call(review_items))
+    r.add_get("/hub/review/card", _review_call(review_card))
+    r.add_get("/hub/review/picture", _review_call(review_picture))
+    r.add_post("/hub/review/decide", _review_call(review_decide))
+    r.add_post("/hub/review/caption", _review_call(review_caption))
+    r.add_get("/hub/review/status", _review_call(review_status))
+    r.add_post("/hub/review/approve", _review_call(review_approve))
     r.add_route("*", "/api/{tail:.*}", passthrough)
     r.add_route("*", "/comfy/{tail:.*}", passthrough)
     r.add_get("/{tail:.*}", web_app)
@@ -705,8 +861,16 @@ def main():
     p.add_argument("--host", default=os.environ.get("COMFORTABLE_HUB_HOST") or "0.0.0.0",
                    help="address to listen on (default: every network of this PC; 127.0.0.1 = this PC only)")
     p.add_argument("--set-pin", action="store_true", help="choose a new PIN (signs every phone out) and exit")
+    p.add_argument("--review-dir", action="append", default=[], metavar="FOLDER",
+                   help="a folder holding LoRA datasets for the Review screen (remembered in hub.json)")
     a = p.parse_args()
     cfg = load_config()
+    for d in a.review_dir:
+        d = str(Path(d).expanduser().resolve())
+        if d not in (cfg.get("review_dirs") or []):
+            cfg["review_dirs"] = [*(cfg.get("review_dirs") or []), d]
+            save_config(cfg)
+            print(f"Review folder added: {d}")
     if a.set_pin or not cfg.get("pin_hash"):
         pin = os.environ.get("COMFORTABLE_HUB_PIN")
         if not pin and sys.stdin.isatty():
@@ -726,6 +890,8 @@ def main():
     print(f"Comfortable hub {VERSION}: open on your phone")
     for line in addresses(a.port):
         print("  " + line)
+    for d in review_dirs(cfg):
+        print(f"  Review: datasets in {d}")
     print("Stop with Ctrl+C. Windows may ask once to allow it on your network: allow private networks only.")
     web.run_app(make_app(cfg), host=a.host, port=a.port, print=None, access_log=None)
 

@@ -11,7 +11,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from aiohttp import web  # noqa: E402
 
-from comfortable import (__version__, api, api_catalog, api_create, api_more, autostop, backup, catalog, config, fixer, health,  # noqa: E402
+from comfortable import (__version__, api, api_catalog, api_create, api_more, api_serene, autostop, backup, catalog, config, fixer, health,  # noqa: E402
                          library, manager, models, notify, store, system)
 from comfortable.downloads import DownloadManager  # noqa: E402
 from comfortable.events import bus  # noqa: E402
@@ -184,6 +184,7 @@ def make_app():
     app.add_routes(api_more.routes)
     app.add_routes(api_catalog.routes)
     app.add_routes(api_create.routes)
+    app.add_routes(api_serene.routes)
     app.add_routes(api.routes)  # last: its catch-all serves the web UI
     app.on_startup.append(on_startup)
     app.on_cleanup.append(on_cleanup)

@@ -1,6 +1,6 @@
 {
  "workflow": "anima-t2i",
- "graph_sha256": "dd55c46c04c32780edd8314721a2f7b2d693bf74efecf42c8c668eaf9b034da5",
+ "graph_sha256": "3317c509453336fb7fdc1aa14214c7f9e18b6a1bfbd9e4e3f92a98c684b75535",
  "frontend": "1.58.5",
  "prompt": {
   "46": {

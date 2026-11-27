@@ -163,7 +163,7 @@ async def main(a):
                         print(f"✗ {w['id']}: {json.dumps(r)[:300]}")
                         continue
                     prompt = v["prompt"]
-                    doc = {"workflow": w["id"], "graph_sha256": hashlib.sha256(path.read_bytes()).hexdigest(), "frontend": v.get("frontend"),
+                    doc = {"workflow": w["id"], "graph_sha256": hashlib.sha256(path.read_bytes().replace(b"\r\n", b"\n")).hexdigest(), "frontend": v.get("frontend"),
                            "prompt": prompt, "controls": controls(ui, prompt)}
                     out = path.with_name(f"{w['id']}.api.json")
                     out.write_text(json.dumps(doc, indent=1, ensure_ascii=False) + "\n", encoding="utf-8")

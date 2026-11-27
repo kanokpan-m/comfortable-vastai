@@ -1,6 +1,6 @@
 {
  "workflow": "ltx23-i2v",
- "graph_sha256": "71690a0e6640c0a1a2b132bd0d5aa60823eb1073a298621a12bbaf8e9ddeb02d",
+ "graph_sha256": "cfd81c2784813bb9ef365049ec3e0fd22ef68a666d33e149b5cf15db31e206fb",
  "frontend": "1.58.5",
  "prompt": {
   "75": {

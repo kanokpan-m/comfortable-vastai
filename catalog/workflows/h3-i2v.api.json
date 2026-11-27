@@ -1,6 +1,6 @@
 {
  "workflow": "h3-i2v",
- "graph_sha256": "b274eacd438af7537e3a1e5685bd58bca9b03602ca068bf87cd6008b4825f68d",
+ "graph_sha256": "19c2cb2bb266333f2847daafaaeba63327f0ddde88e9ccafaf961d0748bd0e82",
  "frontend": "1.58.5",
  "prompt": {
   "92": {

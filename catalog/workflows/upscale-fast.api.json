@@ -1,6 +1,6 @@
 {
  "workflow": "upscale-fast",
- "graph_sha256": "39a688dcbfcd8b2736ae588cf4c33ee47ca848c6e0de072be1836083fe4d2dc2",
+ "graph_sha256": "b024a66dc8d9685ccb0fc5c809aae9d884aae5cccd31809ed0c8d45f4ced1dee",
  "frontend": "1.58.5",
  "prompt": {
   "2": {

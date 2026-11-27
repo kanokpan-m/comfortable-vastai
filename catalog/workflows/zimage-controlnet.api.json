@@ -1,6 +1,6 @@
 {
  "workflow": "zimage-controlnet",
- "graph_sha256": "72a631525c2c067aa32d5a914a88749cfc7f470d0a97b15a46fbcadf978a1309",
+ "graph_sha256": "50f2a95abbd9a81a6d8c916d2583dff0d8c2a185de70e77355c3db22f99687f5",
  "frontend": "1.58.5",
  "prompt": {
   "9": {

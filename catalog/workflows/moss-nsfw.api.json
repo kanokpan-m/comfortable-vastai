@@ -1,6 +1,6 @@
 {
  "workflow": "moss-nsfw",
- "graph_sha256": "585bb6dd92fd50d4e1fd8d5d431a3d2b382be105de9e81751596bd8af928f3cd",
+ "graph_sha256": "0564cbaec8f20c4353a6332018446868fe42fc6ad621ac366bfd9b5fc45ea79c",
  "frontend": "1.58.5",
  "prompt": {
   "9": {

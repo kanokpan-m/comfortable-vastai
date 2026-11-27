@@ -1,6 +1,6 @@
 {
  "workflow": "krea2-t2i",
- "graph_sha256": "ab958fc5b7dd2094a6f09e23601107e446360318f980f588bcf8eefd88ef0570",
+ "graph_sha256": "1a97ef49ace95ccc62216579b3b013ebbab3eeceba504d5f83f3de82fab83214",
  "frontend": "1.58.5",
  "prompt": {
   "29": {

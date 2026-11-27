@@ -1,10 +1,12 @@
 """Offline tests for tools/comfortable.py: workflow sizing, real-cost ranking, slow and bad host handling."""
 import importlib.util
 import os
+import sys
 import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 _tmp = tempfile.mkdtemp()
 os.environ["COMFORTABLE_HOME"] = _tmp
@@ -228,6 +230,64 @@ class AutoSwap(unittest.TestCase):
         calls = self.run_rent(False, [{"score": "poor", "warnings": ["x4 PCIe"]}])
         self.assertEqual([c[0] for c in calls], ["create"])
         self.assertIn("101", cli.bad_hosts())
+
+
+class FakeClock:
+    """The CLI's time module, minus the waiting: sleep moves the clock on at once."""
+
+    def __init__(self):
+        self.now = time.time()
+
+    def time(self):
+        return self.now
+
+    def sleep(self, seconds):
+        self.now += seconds
+
+
+class Booting(unittest.TestCase):
+    """What counts as an instance that won't start, after a rental or after starting a stopped one again."""
+
+    RESTARTING = {"id": 5, "actual_status": "exited", "intended_status": "running", "next_state": "running"}
+
+    def test_exited_after_a_start_is_still_booting(self):
+        # 2026-11-09: Vast showed a restarted instance "exited" with intended/next "running" for about a minute.
+        self.assertIsNone(cli.boot_problem(self.RESTARTING, 60))
+        self.assertIsNone(cli.boot_problem(dict(self.RESTARTING, actual_status="offline"), 300))
+        self.assertIsNone(cli.boot_problem(dict(self.RESTARTING, next_state="stopped"), 300))
+        self.assertEqual(cli.boot_problem(self.RESTARTING, cli.BOOT_TIMEOUT + 1), "still exited after 481 s")
+
+    def test_stuck_or_given_up_hosts_still_fail(self):
+        loading = {"actual_status": "loading", "intended_status": "running", "next_state": "running"}
+        self.assertIsNone(cli.boot_problem(loading, 300))
+        self.assertEqual(cli.boot_problem(dict(loading, actual_status=None), 500), "still loading after 500 s")
+        given_up = dict(loading, intended_status="stopped")  # Vast gave up creating the container
+        self.assertIsNone(cli.boot_problem(given_up, 60))
+        self.assertEqual(cli.boot_problem(given_up, 91), "still loading after 91 s, Vast stopped it")
+
+    def test_wait_ready_waits_through_exited(self):
+        looks = [self.RESTARTING] * 6 + [dict(self.RESTARTING, actual_status="running")]
+        with mock.patch.multiple(cli, time=FakeClock(), instances=lambda: [looks.pop(0) if len(looks) > 1 else looks[0]],
+                                 ssh=lambda inst, command, timeout=60: "DASH_OK"):
+            self.assertEqual(cli.wait_ready(5)["actual_status"], "running")
+
+    def test_wait_ready_gives_up_after_the_boot_timeout(self):
+        with mock.patch.multiple(cli, time=FakeClock(), instances=lambda: [self.RESTARTING]):
+            with self.assertRaisesRegex(cli.HostFailed, r"^never started \(still exited after 4[89]\d s\)$"):
+                cli.wait_ready(5)
+
+    def test_start_command_notes_the_start_for_later_waits(self):
+        calls = []
+        with mock.patch.multiple(cli, vast=lambda *args, **kw: calls.append(args) or "starting instance 59843777",
+                                 STARTS_FILE=Path(tempfile.mkdtemp()) / "starts.json"):
+            argv, sys.argv = sys.argv, ["comfortable", "start", "59843777"]
+            try:
+                cli.main()
+            finally:
+                sys.argv = argv
+            self.assertEqual(calls, [("start", "instance", "59843777")])
+            self.assertAlmostEqual(cli.last_start(59843777), time.time(), delta=5)
+            self.assertIsNone(cli.last_start(1))
 
 
 if __name__ == "__main__":

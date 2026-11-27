@@ -1,6 +1,6 @@
 {
  "workflow": "text-to-music",
- "graph_sha256": "0f136ff35f57b3079bae56b4f7682adc40f2c5fa0f65905aba2f79202f94fa2b",
+ "graph_sha256": "3c8e88344789dd010951f8f70172a816cef3fc38aa93f0a024953d2a0a57f213",
  "frontend": "1.58.5",
  "prompt": {
   "35": {

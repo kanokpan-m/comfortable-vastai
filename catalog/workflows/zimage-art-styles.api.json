@@ -1,6 +1,6 @@
 {
  "workflow": "zimage-art-styles",
- "graph_sha256": "85eb55bb64329907d10008868367b0f1ea05b3ecfac843ec68ea41a63c605cf1",
+ "graph_sha256": "e99b6dc182bbac08a2e14c9cf543783b407849d340447f18b317e36dd91e10bb",
  "frontend": "1.58.5",
  "prompt": {
   "9": {

@@ -1,6 +1,6 @@
 {
  "workflow": "remove-background",
- "graph_sha256": "b84cc81b32315db0a05a891ff1d219d26bd929a513758875dd5058077c24b6f2",
+ "graph_sha256": "2834ace211937ab920b1f308a4e1f96f9c2a5a00e958b79d9bb56a53bea2921f",
  "frontend": "1.58.5",
  "prompt": {
   "17": {

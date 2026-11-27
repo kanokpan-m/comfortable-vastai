@@ -3,11 +3,11 @@ import { ref } from 'vue'
 // Minimal hash router: #/view?key=value. Keeps the app a single static bundle.
 import { embedded } from './bridge'
 
-export const VIEWS = ['start', 'saved', 'create', 'library', 'suggested', 'workflows', 'discover', 'fix', 'downloads', 'gallery', 'monitor', 'settings']
+export const VIEWS = ['start', 'saved', 'serene', 'train', 'create', 'library', 'suggested', 'workflows', 'discover', 'fix', 'downloads', 'gallery', 'monitor', 'settings', 'review']
 
 function parse() {
   const [path, query = ''] = location.hash.replace(/^#\/?/, '').split('?')
-  const view = VIEWS.includes(path) ? path : embedded ? 'fix' : 'library'
+  const view = path === 'simple' ? 'serene' : VIEWS.includes(path) ? path : embedded ? 'fix' : 'library'
   return { view, query: Object.fromEntries(new URLSearchParams(query)) }
 }
 

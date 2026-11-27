@@ -1,6 +1,6 @@
 {
  "workflow": "prompt-from-image",
- "graph_sha256": "b86794615c7ae46bea742ccd4c0f3b6cef26becfe8a0a31a085cad7acc1f2b90",
+ "graph_sha256": "33c0f0bd6f33815e486ad17ca822733f8403fd62eb5b74b9b3623c706bd61073",
  "frontend": "1.58.5",
  "prompt": {
   "5": {

@@ -3,7 +3,7 @@ import { computed, nextTick, ref, watch } from 'vue'
 import { DialogRoot, DialogPortal, DialogOverlay, DialogContent, DialogTitle } from 'reka-ui'
 import {
   Search, BookMarked, Compass, Wand2, Download, Images, Activity, Settings, Plus, HeartPulse, Gauge, CloudUpload,
-  RefreshCw, Package, Layers, CornerDownLeft, Sparkles, Workflow,
+  RefreshCw, Package, Layers, CornerDownLeft, Sparkles, Workflow, Feather, GraduationCap,
 } from '@lucide/vue'
 import { api } from '../lib/api'
 import { go } from '../lib/route'
@@ -19,6 +19,8 @@ watch(() => app.paletteOpen, async (open) => { if (open) { q.value = ''; active.
 const run = (fn) => async () => { app.paletteOpen = false; try { await fn() } catch (e) { app.toast(e.message, 'error') } }
 const items = computed(() => {
   const base = [
+    { group: 'Go to', label: 'Serene', hint: 'easy generation with any model', icon: Feather, run: run(() => go('serene')) },
+    { group: 'Go to', label: 'Train a LoRA', hint: 'from your pictures', icon: GraduationCap, run: run(() => go('train')) },
     { group: 'Go to', label: 'Library', icon: BookMarked, run: run(() => go('library')) },
     { group: 'Go to', label: 'Suggested by AI', hint: 'curated packs', icon: Sparkles, run: run(() => go('suggested')) },
     { group: 'Go to', label: 'Workflows', hint: 'starter templates', icon: Workflow, run: run(() => go('workflows')) },

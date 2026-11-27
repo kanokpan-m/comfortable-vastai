@@ -1,6 +1,6 @@
 # How Comfortable fits together
 
-Repo: `kanokpan-m/comfortable-vastai` (`D:\Projects\Apps\comfortable-vastai`). README "Layout" has
+Repo: `kanokpan-m/comfortable-vastai` (`E:\Projects\comfortable-vastai`). README "Layout" has
 the file-by-file table; this is the map for debugging and for changing things.
 
 ## Contents
@@ -37,6 +37,7 @@ the file-by-file table; this is the map for debugging and for changing things.
 | Dashboard | supervisord program `comfortable`; listens on 127.0.0.1:**17890**; Vast Instance Portal exposes it on **7890** (token auth). Log `/var/log/comfortable.log`. |
 | ComfyUI | supervisord program `comfyui` (from the image); listens on **18188**; the portal exposes **8188**. `supervisorctl restart comfyui`. |
 | Phone hub | `tools/comfortable_hub.py` on the user's PC, port **17880**, PIN sign-in: GPU sessions (rent with the same rules as the MCP server), the connected instance's dashboard passed through an SSH tunnel, outputs copied to `~/Comfortable/outputs`. The Create screen (`/api/create/...` on the dashboard) runs starters from `catalog/workflows/*.api.json`. |
+| Serene and Train | The Serene screen (`dashboard/comfortable/serene.py`, `/api/serene/...`) builds a ComfyUI prompt from a form: any installed image model (family from its name: sdxl, anima, zimage, krea2, moss, qwen21), VAE, any number of LoRAs, start picture / mask, ControlNets, reference pictures, edit. `trainer.py` (`/api/train/...`) keeps datasets in `ComfyUI/input/train-<name>/` and trains SDXL-family models with kohya's sd-scripts (`kohya.py`: pinned to v0.13.1 / commit 88ff6b5, its own venv in `/workspace/.comfortable/kohya`, code in `/workspace/sd-scripts`, installed by `lib/kohya-setup.sh`, which re-clones and rebuilds when the stamp files differ, e.g. an old `sd3` install; each run has a folder `/workspace/.comfortable/train/<run id>/` with the dataset TOML, step checkpoints, samples and `<name>_run/` from `--run_control` (status.json gives state and progress, commands/ takes sample/save/stop/pause/resume), log in `train/<run id>.log`; the finished LoRA and its post-hoc EMA move to `models/loras`). The LoRA pipeline uploads training bundles (`bundles.py`, zip/tar kept byte for byte in `/workspace/.comfortable/train-bundles/<name>/`: subsets with their own repeats, resolution and caption options, alpha-channel loss masks, a validation block, sample prompts, its manifest; refused when sd-scripts would mishandle the captions; `is_reg` and per-subset `validation_split` refused). Runs whitelist network/optimizer options and can pin `model_sha256`, `bundle_sha256` and `manifest_sha256`; the Amanatsu v1.1/v2 hashes are known epsilon models. Full reference: `docs/training.md`. Z-Image / Krea 2 train with core nodes (`TrainLoraNode`, `SaveLoRA`; the LoRA is moved from `output/loras` to `models/loras`). Measured 2026-11-22 on ComfyUI 0.46: the core nodes burn SDXL LoRAs (unweighted clean-picture loss) and fail on Anima (a comfy-kitchen op has no gradient), and `--use-ck-attention` / `--fast` make training silently produce noise. `speedup.py` writes `--highvram` and the CPU thread cap to `/workspace/.env` (lines tagged `# comfortable-simple`). |
 | SSH tunnel (CLI) | `comfortable.py tunnel`: localhost:17890 → dashboard, :17891 → ComfyUI. The MCP server opens its own from :17990. |
 | Models | `/workspace/ComfyUI/models/<folder>/...` (or on `COMFORTABLE_MODEL_VOLUME`, e.g. `/mnt/models`). `unet`≡`diffusion_models`, `clip`≡`text_encoders`. |
 | Dashboard data | `/workspace/.comfortable/` (SQLite `comfortable.db`, `hf_index.json`, `tune.json`, staging). |
@@ -104,6 +105,10 @@ All JSON under `/api/`:
 | `GET/POST library`, `POST library/<id>/install`, `GET/POST/PATCH/DELETE bundles[/<id>]`, `POST bundles/<id>/install` | Library and bundles. |
 | `GET/POST downloads`, `POST downloads/<id>/retry|cancel` | Download queue. |
 | `GET search/civitai?q=&types=&base=`, `GET search/hf?q=`, `GET hf/files?repo=`, `GET resolve?url=` | Model search. |
+| `GET serene`, `POST serene/run`, `POST serene/graph`, `GET serene/preview`, `GET/POST serene/speed` | Serene: options (models by family, what each tool needs), run a request, the prompt it would run, the sampler's latest preview, instance speed. |
+| `GET train`, `POST train/datasets`, `POST train/datasets/<name>/pictures` (multipart), `PUT train/datasets/<name>/caption`, `POST train/run`, `POST train/graph` | LoRA trainer: datasets, captions, runs (states and the saved LoRA in `GET train`). |
+| `GET train/bundles`, `POST train/bundles/<name>` (zip/tar body or multipart `file`), `GET/DELETE train/bundles/<name>` | Training bundles for the LoRA pipeline (`docs/training.md`). |
+| `GET train/runs/<id>`, `POST train/runs/<id>/command {command: sample/save/stop/pause/resume}`, `GET train/runs/<id>/files/<path>`, `POST train/runs/<id>/cancel`, `POST train/runs/<id>/forget {delete_files}` | An sd-scripts run: live status.json and events, run-control commands (stop saves the current weights; cancel kills), its checkpoints and samples. |
 | `POST comfy/restart|free|interrupt` | ComfyUI control. |
 | `GET health/host`, `POST health/host/run`, `GET/POST benchmark[/run]`, `GET autostop`, `PUT settings` | Host check, benchmark, auto-stop, settings. |
 

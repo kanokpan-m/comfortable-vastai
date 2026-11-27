@@ -1,6 +1,6 @@
 {
  "workflow": "seedvr2-image",
- "graph_sha256": "0b0f9505709b4597b93020c84232ea280a370b1df09293d64c42c2c206134353",
+ "graph_sha256": "790e73b31dc062a6224439a8aaa7ba476d453f0d6c7a55313a173c1174a0b0b6",
  "frontend": "1.58.5",
  "prompt": {
   "1": {

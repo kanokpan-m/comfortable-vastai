@@ -1,6 +1,6 @@
 {
  "workflow": "zimage-t2i",
- "graph_sha256": "861371ae07346227df78ef3db2f35d42a2dedd2e611ccd48f282a340ceb440d3",
+ "graph_sha256": "75846978db8d65349015c32626c2a0566c2af4bd15df99615759fc1d84841132",
  "frontend": "1.58.5",
  "prompt": {
   "9": {

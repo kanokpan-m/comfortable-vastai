@@ -1,6 +1,6 @@
 {
  "workflow": "anima-lineart",
- "graph_sha256": "f069c1afb0e865eb120e60aab01251b1dc22276269a1fe20be54ec1119d5c7cb",
+ "graph_sha256": "ebc372bba5ad4845301922caaf98c4c5a3c887d13fd23cd75a0c0ae8dd6988fb",
  "frontend": "1.58.5",
  "prompt": {
   "46": {

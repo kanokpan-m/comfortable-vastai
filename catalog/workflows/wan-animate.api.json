@@ -1,6 +1,6 @@
 {
  "workflow": "wan-animate",
- "graph_sha256": "15450d893dd559ee29f61248dee8c24d96d914fbcd0f147f54fd173dd8829494",
+ "graph_sha256": "d60d44d4c8d19718f2241477d1fbeb407c77dda8748a4efea6a73631ba67d7b8",
  "frontend": "1.58.5",
  "prompt": {
   "189": {

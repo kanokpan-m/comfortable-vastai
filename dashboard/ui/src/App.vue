@@ -1,12 +1,12 @@
 <script setup>
 import { computed, defineAsyncComponent, onMounted } from 'vue'
 import { onKeyStroke } from '@vueuse/core'
-import { BookMarked, Sparkles, Workflow, Compass, Wand2, Download, Images, Activity, Settings, WifiOff, CircleAlert, Clock, ArrowUpCircle, Rocket, WandSparkles, HardDrive } from '@lucide/vue'
+import { BookMarked, Sparkles, Workflow, Compass, Wand2, Download, Images, Activity, Settings, WifiOff, CircleAlert, Clock, ArrowUpCircle, Rocket, WandSparkles, HardDrive, Feather, ClipboardCheck } from '@lucide/vue'
 import { api } from './lib/api'
 import { useApp } from './stores/app'
 import { route, go } from './lib/route'
 import { embedded } from './lib/bridge'
-import { hub, settingUp } from './lib/hub'
+import { hub, settingUp, HUB_VIEWS } from './lib/hub'
 import HubLogin from './components/HubLogin.vue'
 import logoUrl from './assets/logo.png'
 import StatusBar from './components/StatusBar.vue'
@@ -25,6 +25,8 @@ onKeyStroke((e) => (e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k', (e) 
 const lazy = (loader) => defineAsyncComponent({ loader, loadingComponent: ViewState, errorComponent: ViewState, delay: 150, timeout: 30000 })
 const views = {
   start: lazy(() => import('./views/StartView.vue')),
+  serene: lazy(() => import('./views/SereneView.vue')),
+  train: lazy(() => import('./views/TrainView.vue')),
   create: lazy(() => import('./views/CreateView.vue')),
   saved: lazy(() => import('./views/SavedView.vue')),
   library: lazy(() => import('./views/LibraryView.vue')),
@@ -36,8 +38,10 @@ const views = {
   gallery: lazy(() => import('./views/GalleryView.vue')),
   monitor: lazy(() => import('./views/MonitorView.vue')),
   settings: lazy(() => import('./views/SettingsView.vue')),
+  review: lazy(() => import('./views/ReviewView.vue')),
 }
 const pages = computed(() => [
+  { id: 'serene', label: 'Serene', icon: Feather },
   { id: 'create', label: 'Create', icon: WandSparkles },
   { id: 'library', label: 'Library', icon: BookMarked },
   { id: 'suggested', label: 'Suggested', icon: Sparkles },
@@ -54,9 +58,13 @@ const nav = computed(() => {
   if (!hub.on) return pages.value
   const start = { id: 'start', label: 'Start', icon: Rocket, dot: settingUp(hub.state?.task) }
   const saved = { id: 'saved', label: 'Saved', icon: HardDrive }
-  return app.hubOnly ? [start, saved] : [start, ...pages.value.slice(0, 1), saved, ...pages.value.slice(1)]
+  // LoRA dataset review runs on the hub itself, so it works with no GPU.
+  const review = { id: 'review', label: 'Review', icon: ClipboardCheck }
+  return app.hubOnly ? [start, saved, review] : [start, ...pages.value.slice(0, 2), saved, review, ...pages.value.slice(2)]
 })
-const current = computed(() => (app.hubOnly && !['start', 'saved'].includes(route.value.view) ? 'start' : route.value.view))
+const current = computed(() => (app.hubOnly && !HUB_VIEWS.includes(route.value.view) ? 'start' : route.value.view))
+// The trainer is part of Serene: its tab stays lit there.
+const shown = computed(() => (current.value === 'train' ? 'serene' : current.value))
 const stopsIn = computed(() => Math.max(1, Math.round((app.autostop?.stops_in || 0) / 60)))
 const snooze = () => api.post('autostop/snooze').then((s) => (app.autostop = s)).catch((e) => app.toast(e.message, 'error'))
 </script>
@@ -72,8 +80,8 @@ const snooze = () => api.post('autostop/snooze').then((s) => (app.autostop = s))
       <a
         v-for="n in nav" :key="n.id" :href="`#/${n.id}`"
         class="relative flex w-14 flex-col items-center gap-1 rounded-lg py-2 text-[10px] font-medium transition-colors"
-        :class="current === n.id ? 'bg-hover text-fg' : 'text-fg2 hover:bg-hover hover:text-fg'"
-        :aria-current="current === n.id ? 'page' : undefined"
+        :class="shown === n.id ? 'bg-hover text-fg' : 'text-fg2 hover:bg-hover hover:text-fg'"
+        :aria-current="shown === n.id ? 'page' : undefined"
       >
         <component :is="n.icon" class="size-5" />
         {{ n.label }}
@@ -120,8 +128,8 @@ const snooze = () => api.post('autostop/snooze').then((s) => (app.autostop = s))
       <a
         v-for="n in nav" :key="n.id" :href="`#/${n.id}`"
         class="relative flex min-w-0 flex-1 flex-col items-center gap-0.5 py-2 text-[10px]"
-        :class="current === n.id ? 'text-fg' : 'text-muted'"
-        :aria-current="current === n.id ? 'page' : undefined"
+        :class="shown === n.id ? 'text-fg' : 'text-muted'"
+        :aria-current="shown === n.id ? 'page' : undefined"
         :aria-label="n.label" :title="n.label"
       >
         <component :is="n.icon" class="size-5" />

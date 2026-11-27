@@ -5,6 +5,8 @@ Run: python -m unittest tests/test_mcp.py   (needs: pip install "mcp>=2.3,<3" re
 """
 import os
 import sys
+import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -183,6 +185,140 @@ class Renting(McpCase):
             self.assertFalse(err)
         finally:
             cli.pick_instance = original
+
+
+class Clock:
+    """The time module of the server and the CLI: each look at Vast moves it on by a poll; nothing sleeps."""
+
+    def __init__(self):
+        self.now = time.time()
+
+    def time(self):
+        return self.now
+
+    def __getattr__(self, name):
+        return getattr(time, name)
+
+
+def vast_instance(status, wants="running", iid=59843777, machine=146403):
+    return {"id": iid, "machine_id": machine, "gpu_name": "RTX 3090", "actual_status": status, "intended_status": wants,
+            "next_state": wants, "dph_total": 0.25, "status_msg": "test"}
+
+
+class Booting(McpCase):
+    """wait_for_instance after renting or starting, with what Vast reports scripted (the last state repeats)."""
+
+    def setUp(self):
+        super().setUp()
+        self.clock, self.states, self.bad, self.patched = Clock(), [], [], []
+
+        def look():
+            self.clock.now += 10
+            return [self.states.pop(0) if len(self.states) > 1 else self.states[0]]
+
+        def no_tunnel(*_a, **_k):
+            raise m.ToolError("no tunnel in tests")
+
+        for obj, name, value in (
+                (m, "time", self.clock), (cli, "time", self.clock), (m, "POLL_SECONDS", 0), (m, "get_conn", no_tunnel),
+                (cli, "STARTS_FILE", Path(tempfile.mkdtemp()) / "starts.json"),
+                (cli, "remember_bad", lambda machine, gpu, reason: self.bad.append((machine, reason))),
+                (cli, "instances", look), (cli, "pick_instance", lambda iid: self.states[0]),
+                (cli, "ssh", lambda inst, command, timeout=60: "DASH_OK"),
+                (cli, "dash", lambda inst, path, method="GET", body=None, timeout=60:
+                    {"result": {"score": "good", "warnings": []}, "running": False})):
+            self.patched.append((obj, name, getattr(obj, name)))
+            setattr(obj, name, value)
+
+    def tearDown(self):
+        for obj, name, value in reversed(self.patched):
+            setattr(obj, name, value)
+        super().tearDown()
+
+    async def start(self, iid=59843777):
+        err, out = await self.call("manage_instance", {"instance_id": iid, "action": "start", "confirm": True})
+        self.assertFalse(err, out)
+        self.assertIn(("start", "instance", str(iid)), self.vast_calls)
+        return out
+
+    async def wait(self, iid=59843777, timeout=300):
+        err, out = await self.call("wait_for_instance", {"instance_id": iid, "timeout_seconds": timeout})
+        self.assertFalse(err, out)
+        return out
+
+    async def test_restart_after_auto_stop_boots_instead_of_failing(self):
+        # 2026-11-09: 59843777, rented here 3 hours earlier and auto-stopped, was started again. Vast showed it "exited"
+        # with intended_status/next_state "running" for about a minute; wait_for_instance said it never started,
+        # marked machine 146403 bad and advised destroying it.
+        m.STATE["rented"][59843777] = {"at": self.clock.now - 11808, "kind": "rent", "machine_id": 146403,
+                                       "measured": False, "dash_at": self.clock.now - 11700}
+        self.states = [vast_instance("exited", "stopped")]
+        self.assertIn("wait_for_instance", (await self.start())["next"])
+        self.states = [vast_instance("exited")] * 6 + [vast_instance("running")]
+        out = await self.wait()
+        self.assertEqual(out["state"], "ready", out)
+        self.assertEqual(self.bad, [])
+        self.assertNotIn("benchmark", out)  # that's for a new rental of a GPU model not measured yet
+
+    async def test_start_from_the_cli_or_hub_resets_the_timer_too(self):
+        m.STATE["rented"][59843777] = {"at": self.clock.now - 11808, "kind": "rent", "machine_id": 146403}
+        cli.note_start(59843777)  # `comfortable.py start`, or the phone hub, in another process
+        self.states = [vast_instance("exited")]
+        out = await self.wait(timeout=60)
+        self.assertEqual(out["state"], "waiting", out)
+        self.assertLess(out["seconds_booting"], 120)
+        self.assertEqual(self.bad, [])
+
+    async def test_start_from_vast_console_after_a_watched_boot(self):
+        m.STATE["rented"][59843777] = {"at": self.clock.now - 600, "kind": "rent", "machine_id": 146403,
+                                       "dash_at": self.clock.now - 500}
+        self.states = [vast_instance("exited")] * 3 + [vast_instance("running")]
+        self.assertEqual((await self.wait())["state"], "ready")
+        self.assertEqual(self.bad, [])
+
+    async def test_restart_that_never_comes_back_fails_but_keeps_the_instance(self):
+        self.states = [vast_instance("exited", "stopped")]
+        await self.start()
+        self.states = [vast_instance("exited")]
+        out = await self.wait(timeout=900)
+        self.assertEqual(out["state"], "failed", out)
+        self.assertRegex(out["reason"], r"^did not start \(still exited after 4[89]\d s\)$")
+        self.assertNotIn("manage_instance(destroy", out["advice"])
+        self.assertIn("cloud.vast.ai", out["advice"])
+        self.assertIn("hosts --forget 146403", out["advice"])
+        self.assertEqual([machine for machine, _ in self.bad], [146403])
+
+    async def test_stopped_instance_nobody_started_is_not_a_bad_host(self):
+        m.STATE["rented"][59843777] = {"at": self.clock.now - 11808, "kind": "rent", "machine_id": 146403}
+        self.states = [vast_instance("exited", "stopped")]
+        out = await self.wait()
+        self.assertEqual(out["state"], "stopped", out)
+        self.assertNotIn("manage_instance(destroy", out["advice"])
+        self.assertEqual(self.bad, [])
+
+    async def rent(self):
+        err, out = await self.call("find_gpu", {"limit": 1})
+        self.assertFalse(err, out)
+        err, out = await self.call("rent_gpu", {"offer_id": 42, "confirm": True})
+        self.assertFalse(err, out)
+        self.assertEqual(m.STATE["rented"][777]["kind"], "rent")
+        return out["instance_id"]
+
+    async def test_new_rental_stuck_loading_still_fails_with_destroy_advice(self):
+        iid = await self.rent()
+        self.states = [vast_instance("loading", iid=iid, machine=1042)]
+        out = await self.wait(iid, timeout=900)
+        self.assertEqual(out["state"], "failed", out)
+        self.assertRegex(out["reason"], r"^never started \(still loading after 4[89]\d s\)$")
+        self.assertIn("manage_instance(destroy, confirm=true)", out["advice"])  # nothing of the user's on it yet
+        self.assertEqual([machine for machine, _ in self.bad], [1042])
+
+    async def test_vast_giving_up_on_a_new_rental_still_fails_fast(self):
+        iid = await self.rent()
+        self.states = [vast_instance("loading", "stopped", iid=iid, machine=1042)]
+        out = await self.wait(iid)
+        self.assertEqual(out["state"], "failed", out)
+        self.assertRegex(out["reason"], r"^never started \(still loading after (9\d|1\d\d) s, Vast stopped it\)$")
 
 
 class CatalogHelpers(unittest.TestCase):

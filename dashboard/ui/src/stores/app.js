@@ -1,7 +1,7 @@
 import { defineStore } from 'pinia'
 import { api } from '../lib/api'
 import { notify } from '../lib/notify'
-import { hub, detectHub, refreshHub } from '../lib/hub'
+import { hub, detectHub, refreshHub, HUB_VIEWS } from '../lib/hub'
 import { go, route } from '../lib/route'
 
 const ACTIVE = new Set(['queued', 'starting', 'downloading', 'verifying'])
@@ -23,6 +23,7 @@ export const useApp = defineStore('app', {
     modelsLoaded: false,
     toasts: [],
     galleryTick: 0,      // bumped when ComfyUI writes new outputs
+    previewTick: 0,      // bumped when the sampler sends a new preview picture (Serene)
     health: null,        // host health result
     healthRunning: false,
     bench: { running: false, step: '', error: '' },
@@ -60,7 +61,7 @@ export const useApp = defineStore('app', {
           return
         }
         this.hubOnly = !hub.state?.connected
-        if (this.hubOnly || !location.hash.replace(/^#\/?/, '')) go('start')
+        if ((this.hubOnly && !HUB_VIEWS.includes(route.value.view)) || !location.hash.replace(/^#\/?/, '')) go('start')
         if (this.hubOnly) {
           this.ready = true
           return
@@ -121,6 +122,7 @@ export const useApp = defineStore('app', {
       on('models', () => { this.loadModels(); this.refreshCatalog() })
       on('settings', (s) => { this.boot.settings = s })
       on('outputs', () => { this.galleryTick++ })
+      on('preview', (p) => { this.previewTick = p.at })
       on('health', (h) => { this.healthRunning = h.running; if (h.result) this.health = h.result })
       on('benchmark', (b) => { this.bench = b })
       on('backup', (b) => { this.backup = { ...(this.backup || {}), ...b } })

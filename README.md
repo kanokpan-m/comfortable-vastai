@@ -46,6 +46,25 @@ https://raw.githubusercontent.com/kanokpan-m/comfortable-vastai/refs/heads/main/
 - **Create.** Run any starter from a plain form made for phones: prompt, pictures / audio / video
   from your camera roll, size, seed, the template's own switches, LoRAs added on the spot, model
   swaps and every other setting; progress and results on the same screen.
+- **Serene.** The easy-to-use side of Comfortable (Comfortable works inside ComfyUI; Serene is the convenient version of it): one screen for every image model, with no workflow to pick: choose any installed
+  model (SDXL / Illustrious / Pony, Anima, Z-Image, Krea 2, MOSS-Image, Qwen-Image 2.1), any VAE,
+  as many LoRAs as you like, and switch tools on: start picture, inpainting with a mask you paint
+  on the picture, ControlNets (with edge, line-art and pose extraction), reference pictures (style
+  or character), and Edit by instruction with Qwen-Image 2.1 (up to 10 reference pictures) or
+  MOSS-Image. The graph is built for you with the same node ids every run, so ComfyUI reloads and
+  re-encodes nothing that didn't change; Fast uses the model's speed LoRA, Draft the tiny VAE, and
+  the sampler's preview shows while it works. "Instance speed" keeps models on the GPU between
+  pictures.
+- **Train a LoRA.** From Serene: make a dataset from your pictures (sized on upload, a caption
+  each), pick the model, press Train; the finished LoRA lands in `models/loras`, ready to use.
+  SDXL-family models (Illustrious, NoobAI, Pony) train with kohya's sd-scripts v0.13.1, installed
+  into its own environment on first use (about 5 minutes); Z-Image and Krea 2 use ComfyUI's own
+  training nodes as a normal job (not yet proven on a GPU). ComfyUI's nodes burn SDXL LoRAs and
+  can't train Anima in ComfyUI 0.46, so Anima is not offered. For a character LoRA pipeline, a
+  training bundle carries subsets with their own repeats and resolution, alpha-channel loss masks,
+  a validation set and sample prompts, kept byte for byte; runs pin the checkpoint and the data by
+  SHA256, report from sd-scripts' run control and can end with a post-hoc EMA average
+  ([docs/training.md](docs/training.md)).
 - **Host health.** About 20 s after boot the dashboard measures usable VRAM, power limit, PCIe
   link, host→GPU copy speed, disk read and download speed, and warns about hosts that would give
   you a fraction of the GPU you paid for.
@@ -74,6 +93,12 @@ uv run --script tools/comfortable_hub.py             # prints the address to ope
 - **Saved:** every new image, video and song is copied to `~/Comfortable/outputs/<instance>/`
   on the PC within about 20 s (`COMFORTABLE_HUB_BACKUP_DIR` to change it), and stays browsable
   from the phone after the instance is gone.
+- **Review:** LoRA datasets on the PC (`tools/lora_review.py`), the one human step before
+  training: every picture with its caption, filters, keep/reject (A, X, U, J/K), tag edits with the
+  fixed caption parts locked, coverage by angle and framing, and Approve, which writes the bundle
+  with the decisions applied and records its `bundle_sha256` (see
+  [docs/training.md](docs/training.md#review-before-training)). Needs no GPU. Point it at the
+  folder holding the datasets once: `--review-dir E:\Database`.
 
 Same Wi-Fi works as is (Windows asks once to allow it: private networks only). From anywhere,
 install [Tailscale](https://tailscale.com) on the PC and the phone and open the PC's Tailscale
@@ -95,6 +120,7 @@ minutes, re-checked before renting.
 | `SAGE_ATTENTION` | `0` | `1`: SageAttention 1. `2`: SageAttention 2 from a prebuilt wheel (seconds), else a source build (3-5 min), else falls back to 1. |
 | `COMFORTABLE_TUNE` | `1` | `0`: skip auto-tuning and use the template's `COMFYUI_ARGS` unchanged. |
 | `COMFORTABLE_ATTENTION` | `auto` | Force `sage`, `ck`, `xformers` or `pytorch` instead of the benchmark winner. |
+| `COMFORTABLE_HIGHVRAM` | `0` | `1`: start ComfyUI with `--highvram` (models stay on the GPU between jobs: faster pictures, not for models bigger than the GPU's memory). The Serene screen's "Instance speed" switches the same thing. CPU threads are always capped at the container's CPU quota. |
 | `COMFY_FAST` | `0` | `1`: the `--fast` features this GPU supports (fp16 accumulation, autotune, fp8 matmul on RTX 40+). `all`: every `--fast` feature. |
 | `MONGO_URI` | | MongoDB for library/bundles/settings/benchmarks and the suggestions catalog, shared between instances; SQLite is used if unset or unreachable. |
 | `COMFORTABLE_MONGO_DB` | `comfortable` | Database name in that MongoDB (layout: [docs/database.md](docs/database.md)). |
@@ -163,14 +189,15 @@ the folder to `~/.claude/skills/comfortable/`).
 | `lib/update.sh` | Update in place: swaps `/opt/comfortable` for the latest `COMFORTABLE_REF` and restarts the dashboard. |
 | `comfyui_ext/` | The ComfyUI extension: proxies `/comfortable/*` to the dashboard and adds the Comfortable tab and workflow-load check. |
 | `dashboard/server.py` | Dashboard entry point (aiohttp, runs in ComfyUI's venv; binds 127.0.0.1:17890 behind the portal). |
-| `dashboard/comfortable/` | Backend: `store` (SQLite + incremental MongoDB sync, schema v3), `schema` (document shapes), `sources` (Civitai / Hugging Face), `downloads` (aria2 queue with resume + SHA-256 checks), `models`, `workflows`, `fixer` (model and node-pack resolution), `manager` (ComfyUI-Manager, legacy or built-in `/v2` API), `catalog` (suggestions and starter workflows), `create` (the Create screen: starter forms and runs), `library`, `health`, `bench`, `autostop`, `backup`, `updater`, `system`, `gallery`, `api` / `api_more` / `api_catalog` (routes), `events` (SSE). |
+| `dashboard/comfortable/` | Backend: `store` (SQLite + incremental MongoDB sync, schema v3), `schema` (document shapes), `sources` (Civitai / Hugging Face), `downloads` (aria2 queue with resume + SHA-256 checks), `models`, `workflows`, `fixer` (model and node-pack resolution), `manager` (ComfyUI-Manager, legacy or built-in `/v2` API), `catalog` (suggestions and starter workflows), `create` (the Create screen: starter forms and runs), `serene` (the Serene screen: builds the ComfyUI graph from a form), `trainer` (LoRA training datasets and runs), `kohya` (SDXL LoRA training with sd-scripts: dataset files, commands, run control), `bundles` (training bundles: upload, hashes, checks), `speedup` (instance speed settings), `library`, `health`, `bench`, `autostop`, `backup`, `updater`, `system`, `gallery`, `api` / `api_more` / `api_catalog` / `api_create` / `api_serene` (routes), `events` (SSE). |
 | `catalog/` | The "Suggested by AI" catalog (`catalog.json`), starter workflow graphs (`workflows/`) and the recipes that build them from ComfyUI's official templates (`starters.json`). See [catalog/README.md](catalog/README.md). |
 | `docs/database.md` | The MongoDB / SQLite layout and how instances sync. |
+| `docs/training.md` | LoRA training: the sd-scripts install, run options, training bundles, run control and the routes. |
 | `dashboard/ui/` | Web UI source: Vue 3 + Tailwind CSS 4 + reka-ui + Lucide, the same stack and design tokens as ComfyUI's frontend. |
 | `dashboard/web/` | Built web UI (committed, so instances need no Node), served at `/`. |
 | `supervisor/` | supervisord program definition and launcher. |
-| `tools/` | `comfortable.py` (rent/manage CLI), `comfortable_mcp.py` (MCP server for AI assistants, [docs/mcp.md](docs/mcp.md)), `catalog.py` (check, verify and publish the catalog to MongoDB), `starters.py` (build starter workflows from official templates), `starter_api.py` (save each starter in the form ComfyUI runs, for the Create screen), `comfortable_hub.py` (the phone hub), `claude-skill/` (the Claude Code skill), `build-sage-wheel.sh` (the SageAttention wheel published as a release). |
-| `tests/` | `api_test.py` (end-to-end API test, run by CI against a local server) and offline unit tests (`test_cli`, `test_fixer`, `test_store`, `test_mcp`, `test_starters`, `test_hub`, `test_create`). |
+| `tools/` | `comfortable.py` (rent/manage CLI), `comfortable_mcp.py` (MCP server for AI assistants, [docs/mcp.md](docs/mcp.md)), `catalog.py` (check, verify and publish the catalog to MongoDB), `starters.py` (build starter workflows from official templates), `starter_api.py` (save each starter in the form ComfyUI runs, for the Create screen), `comfortable_hub.py` (the phone hub), `lora_review.py` (LoRA dataset review, served by the hub), `claude-skill/` (the Claude Code skill), `build-sage-wheel.sh` (the SageAttention wheel published as a release). |
+| `tests/` | `api_test.py` (end-to-end API test, run by CI against a local server) and offline unit tests (`test_cli`, `test_fixer`, `test_store`, `test_mcp`, `test_starters`, `test_hub`, `test_create`, `test_serene`, `test_kohya`, `test_review`). |
 
 ## Development
 
