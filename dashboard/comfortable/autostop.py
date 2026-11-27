@@ -72,6 +72,17 @@ def training():
         return False
 
 
+async def refresh_training():
+    """Bring the training runs up to date (trainer.runs finishes ended runs and publishes their LoRAs).
+    Without this a run's record says "running" until someone opens the Train screen, so a finished run would
+    keep the instance busy for ever (2026-11-27: an hour of idle GPU after the Krixi run)."""
+    try:
+        from . import trainer
+        await trainer.runs()
+    except Exception:
+        pass
+
+
 def snooze(store, minutes=None):
     _state["idle_since"] = time.time()
     _state["warned"] = False
@@ -138,6 +149,7 @@ async def loop(store, downloads, interval=20):
         try:
             minutes = int(store.setting("auto_stop_minutes") or 0)
             snap = await system.snapshot()
+            await refresh_training()
             if not minutes or _busy(snap, downloads) or time.time() < _state["snoozed_until"]:
                 if _state["warned"]:
                     bus.publish("autostop", status(store))

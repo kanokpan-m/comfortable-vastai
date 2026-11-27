@@ -191,6 +191,7 @@ async def train_forget(request):
 @routes.get("/api/train/runs/{id}")
 async def train_run_details(request):
     """The run with sd-scripts' live status.json, its last events, command results, files and log tail."""
+    await trainer.runs()  # a run that has ended is finished here too, not only on the Train screen
     return ok(await asyncio.to_thread(trainer.run_details, request.match_info["id"]))
 
 

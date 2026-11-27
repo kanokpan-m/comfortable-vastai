@@ -66,6 +66,29 @@ class Busy(unittest.TestCase):
         self.assertEqual(why, ["ComfyUI", "downloads", "GPU"])
 
 
+class FinishedRun(unittest.TestCase):
+    """A kohya run whose process has ended stops counting as training once auto-stop refreshes the runs, and
+    its LoRA is published, with nobody opening the Train screen (2026-11-27: "running" for an hour after)."""
+
+    def test_refresh_finishes_an_ended_run(self):
+        from comfortable import config, kohya
+        out = kohya.RUN_DIR / "kohya-1-k"
+        (out / "k_run").mkdir(parents=True, exist_ok=True)
+        header = json.dumps({"__metadata__": {"ss_new_sd_model_hash": "ab" * 32}}).encode()
+        (out / "k.safetensors").write_bytes(len(header).to_bytes(8, "little") + header)
+        (out / "k_run" / "status.json").write_text(json.dumps({"state": "finished"}), encoding="utf-8")
+        run = {"id": "kohya-1-k", "engine": "kohya", "state": "running", "at": 1, "output": "k",
+               "run_dir": str(out), "pid": 2 ** 22 + 12345}  # no such process
+        trainer.RUNS_FILE.parent.mkdir(parents=True, exist_ok=True)
+        trainer.RUNS_FILE.write_text(json.dumps([run]), encoding="utf-8")
+        self.assertTrue(autostop.training())
+        asyncio.run(autostop.refresh_training())
+        self.assertFalse(autostop.training())
+        done = trainer._load_runs()[0]
+        self.assertEqual((done["state"], done["lora"]), ("done", "k.safetensors"))
+        self.assertTrue((config.MODELS_DIR / "loras" / "k.safetensors").is_file())
+
+
 class Uploads(unittest.TestCase):
     def test_a_big_body_counts_while_it_arrives(self):
         seen = {}
