@@ -1,23 +1,75 @@
 """Stop the instance after it has been idle for a while (off unless set in Settings).
 
 Idle means: ComfyUI not running anything, empty queue, no active downloads, no
-backup or benchmark in progress, and GPU load under 10%. Five minutes before
+backup or benchmark in progress, no training run (a paused one or one still installing
+sd-scripts included), no upload coming in to the dashboard (a training bundle, pictures),
+no file transfer over SSH (scp, sftp, rsync, rclone, wget, curl, aria2c, the Hugging Face
+CLI), and GPU load under 10%. An upload or an SCP copy keeps the GPU idle, so before
+these were counted an instance could stop halfway through receiving a training bundle
+(2026-11-27, a 242 MB bundle over a slow line). Five minutes before
 stopping it warns everywhere (dashboard banner, ComfyUI toast via the extension,
 Discord) and "Keep running" postpones it. If output backup is configured it
 backs up first. Stopping uses Vast's API with the instance's own key, so the
 disk (models, outputs) is kept and the instance can be started again later.
 """
 import asyncio
+import os
 import time
 
 import aiohttp
+from aiohttp import web
 
 from . import backup, bench, config, notify, system
 from .events import bus
 from .util import log
 
 WARN_BEFORE = 5 * 60
-_state = {"idle_since": time.time(), "warned": False, "stopping": False, "snoozed_until": 0.0}
+_state = {"idle_since": time.time(), "warned": False, "stopping": False, "snoozed_until": 0.0, "busy": []}
+_uploads = {"open": 0}
+# Programs that move files in or out: while one runs, someone is filling or emptying the disk.
+TRANSFERS = {"scp", "sftp-server", "rsync", "rclone", "wget", "curl", "aria2c", "hf", "huggingface-cli", "git-lfs"}
+UPLOAD_METHODS = {"POST", "PUT", "PATCH"}
+
+
+@web.middleware
+async def track_uploads(request, handler):
+    """Counts requests whose body is still arriving or being stored (a training bundle,
+    pictures): from the moment the handler starts until it answers."""
+    big = request.method in UPLOAD_METHODS and (request.content_length is None or request.content_length > 1 << 20)
+    if big:
+        _uploads["open"] += 1
+    try:
+        return await handler(request)
+    finally:
+        if big:
+            _uploads["open"] -= 1
+
+
+def transfers(proc="/proc"):
+    """Names of the file-transfer programs running now (an empty list off Linux)."""
+    found = []
+    try:
+        pids = [p for p in os.listdir(proc) if p.isdigit()]
+    except OSError:
+        return found
+    for pid in pids:
+        try:
+            with open(os.path.join(proc, pid, "comm"), encoding="utf-8", errors="replace") as f:
+                name = f.read().strip()
+        except OSError:
+            continue
+        if name in TRANSFERS:
+            found.append(name)
+    return sorted(set(found))
+
+
+def training():
+    """True while a training run is queued or running (paused, installing or merging too)."""
+    try:
+        from . import trainer
+        return any(r.get("state") in ("queued", "running") for r in trainer._load_runs())
+    except Exception:
+        return False
 
 
 def snooze(store, minutes=None):
@@ -33,15 +85,39 @@ def status(store):
     idle = time.time() - _state["idle_since"]
     return {"enabled": minutes > 0, "minutes": minutes, "idle_seconds": int(idle),
             "stops_in": int(minutes * 60 - idle) if minutes else None, "warned": _state["warned"],
-            "stopping": _state["stopping"], "available": bool(config.VAST_CONTAINER_ID and config.VAST_API_KEY)}
+            "stopping": _state["stopping"], "available": bool(config.VAST_CONTAINER_ID and config.VAST_API_KEY),
+            "busy": list(_state["busy"])}
+
+
+def busy_reasons(snap, downloads, proc="/proc"):
+    """What keeps the instance working now; empty when it is idle."""
+    comfy = snap.get("comfy") or {}
+    gpu = (snap.get("gpus") or [{}])[0]
+    why = []
+    if comfy.get("running") or comfy.get("queue_remaining"):
+        why.append("ComfyUI")
+    if downloads.running or any(t["status"] in ("queued", "starting", "downloading", "verifying") for t in downloads.tasks.values()):
+        why.append("downloads")
+    if backup._state["running"]:
+        why.append("backup")
+    if bench._state["running"]:
+        why.append("benchmark")
+    if training():
+        why.append("training")
+    if _uploads["open"] > 0:
+        why.append("upload")
+    moving = transfers(proc)
+    if moving:
+        why.append("transfer: " + ", ".join(moving))
+    if (gpu.get("util") or 0) >= 10:
+        why.append("GPU")
+    return why
 
 
 def _busy(snap, downloads):
-    comfy = snap.get("comfy") or {}
-    gpu = (snap.get("gpus") or [{}])[0]
-    return bool(comfy.get("running") or comfy.get("queue_remaining") or downloads.running or
-                any(t["status"] in ("queued", "starting", "downloading", "verifying") for t in downloads.tasks.values()) or
-                backup._state["running"] or bench._state["running"] or (gpu.get("util") or 0) >= 10)
+    why = busy_reasons(snap, downloads)
+    _state["busy"] = why
+    return bool(why)
 
 
 async def stop_instance():

@@ -178,7 +178,7 @@ def register_mimetypes():
 def make_app():
     register_mimetypes()
     config.ensure_dirs()
-    app = web.Application(middlewares=[api.errors], client_max_size=64 * 1024 * 1024)
+    app = web.Application(middlewares=[api.errors, autostop.track_uploads], client_max_size=64 * 1024 * 1024)
     app["store"] = store.init()
     app["downloads"] = DownloadManager(app["store"])
     app.add_routes(api_more.routes)

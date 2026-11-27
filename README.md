@@ -70,7 +70,7 @@ https://raw.githubusercontent.com/kanokpan-m/comfortable-vastai/refs/heads/main/
   you a fraction of the GPU you paid for.
 - **GPU value.** A standard SD 1.5 benchmark, saved with the price, gives images per dollar for
   every GPU you rent.
-- **Auto-stop** after N idle minutes (warns 5 minutes ahead, inside ComfyUI too), **output backup**
+- **Auto-stop** after N idle minutes (warns 5 minutes ahead, inside ComfyUI too; training runs, uploads and SSH file copies count as work), **output backup**
   to a private Hugging Face dataset, **update in place** from Settings, browser notifications,
   Ctrl+K command palette.
 
