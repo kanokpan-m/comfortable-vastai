@@ -157,9 +157,12 @@ function ownTags(l) {
     out.push(t.trim())
   }
   for (const w of lib(l.name)?.trigger_words || []) splitTags(w).forEach(add)
-  // From the file, only tokens written with underscores (veera_wings, yue_arena_of_valor): captions write
-  // ordinary tags with spaces, and the tag list misses some of those (looking away, beige background).
-  for (const [t, n] of loraMeta[l.name]?.tags || []) if (n >= 2 && /_/.test(t)) add(t)
+  // From the file: tokens written with underscores (veera_wings, yue_arena_of_valor), and a word without
+  // one only when it is in a quarter of the pictures or more (the trigger: veera). Captions write ordinary
+  // tags with spaces, and the tag list misses some of those (looking away, beige background).
+  const tags = loraMeta[l.name]?.tags || []
+  const most = Math.max(0, ...tags.map(([, n]) => n))
+  for (const [t, n] of tags) if (n >= 2 && (/_/.test(t) || n >= most / 4)) add(t)
   return out
 }
 const loraTags = computed(() => f.loras.map((l, i) => ({ lora: l, color: LORA_COLORS[i % LORA_COLORS.length], tags: ownTags(l), on: l.on !== false && l.tags !== false })))

@@ -57,8 +57,9 @@ export function splitTags(text) {
   return parts
 }
 
-/** A tag reduced to what it means: weights and escapes gone, lower case, underscores as spaces.
- *  "(Teeri_Hat:1.2)" and "teeri hat" give the same key. */
+/** A tag reduced to what it means: weights and escapes gone, lower case, underscores and hyphens as
+ *  spaces. "(Teeri_Hat:1.2)" and "teeri hat" give the same key, so do "three-quarter view" and
+ *  "three_quarter_view". */
 export function tagKey(tag) {
   let t = String(tag ?? '').trim()
   for (let k = 0; k < 4; k++) {
@@ -67,7 +68,7 @@ export function tagKey(tag) {
     t = m[1]
   }
   t = t.replace(/:\s*-?[\d.]+$/, '')
-  return t.replace(/\\(.)/g, '$1').toLowerCase().replace(/_/g, ' ').replace(/\s+/g, ' ').trim()
+  return t.replace(/\\(.)/g, '$1').toLowerCase().replace(/(?<=\w)-(?=\w)/g, ' ').replace(/_/g, ' ').replace(/\s+/g, ' ').trim()
 }
 
 /** The prompt the model gets: groups that are off left out, tags whose key is in `drop` taken out,
