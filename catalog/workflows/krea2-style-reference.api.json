@@ -1,6 +1,6 @@
 {
  "workflow": "krea2-style-reference",
- "graph_sha256": "e352eb828946aabeb59837555f07e1ed42840b2746167cdf656e0c68102d2867",
+ "graph_sha256": "136a2f8e0d64f2b97b45551e9bbede1710325d2910d2601eba4ba1a280adcf38",
  "frontend": "1.58.5",
  "prompt": {
   "29": {

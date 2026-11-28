@@ -6,7 +6,7 @@ description: Set up, run and manage ComfyUI on rented Vast.ai GPUs with the user
 # Comfortable: ComfyUI on Vast.ai
 
 The user's own stack, repo `kanokpan-m/comfortable-vastai` (checked out at
-`D:\Projects\Apps\comfortable-vastai` on their PC). An instance rented with the Vast template
+`E:\Projects\comfortable-vastai` on their PC). An instance rented with the Vast template
 "Comfortable" provisions ComfyUI plus the **Comfortable dashboard**: model library and bundles,
 a download queue with checksums, a fixer for missing models and node packs, the curated
 **"Suggested by AI" catalog** (model packs + starter workflows with every model selected), host
@@ -19,7 +19,7 @@ right workflow open and every file in place, spending as little money and waitin
 1. **MCP tools `mcp__comfortable__*`** when they are listed: structured results, one-call batch
    installs, offline catalog answers, and renting guarded by `confirm`. Tool-by-tool notes,
    setup and troubleshooting: [references/mcp.md](references/mcp.md).
-2. **The CLI** otherwise: `python D:\Projects\Apps\comfortable-vastai\tools\comfortable.py <cmd>`
+2. **The CLI** otherwise: `python E:\Projects\comfortable-vastai\tools\comfortable.py <cmd>`
    (same ranking and rent logic; use the Python that has `vastai` installed; on Windows plain
    `python` may be the Store stub). Commands and the rent procedure: [references/cli.md](references/cli.md).
 3. **Any dashboard route**: MCP `call_dashboard_api` or `comfortable.py api PATH`. Architecture,
@@ -89,6 +89,11 @@ bundles with auto-install bring the models back on the next instance. Money fact
 [references/cli.md](references/cli.md#money-facts). Then `manage_instance(..., confirm=true)` once
 they say which.
 
+Starting a stopped one again (auto-stop stops it after idle minutes): after their yes,
+`manage_instance(start, confirm=true)`, then `wait_for_instance`. It shows `exited` for a minute or
+two while it boots; that's normal. Its disk holds their models, so even if it doesn't come back,
+never offer to destroy it: look at it in Vast's console or wait, and tell the user.
+
 ## Rules, and why
 
 - **Money and destruction need the user's yes to that exact action.** Renting, start, stop and
@@ -120,5 +125,5 @@ in $/h; mention the ETA when something will take minutes.
 Architecture, ports, logs, env vars and API routes: [references/ecosystem.md](references/ecosystem.md).
 Updating the catalog (new models, starters, publishing to MongoDB):
 [references/catalog.md](references/catalog.md). Database layout: `docs/database.md` in the repo.
-Tests: `python -m unittest tests/test_cli.py tests/test_fixer.py tests/test_store.py tests/test_mcp.py tests/test_starters.py tests/test_hub.py tests/test_create.py`,
+Tests: `python -m unittest tests/test_cli.py tests/test_fixer.py tests/test_store.py tests/test_mcp.py tests/test_starters.py tests/test_hub.py tests/test_create.py tests/test_serene.py`,
 and `tests/api_test.py` against a local dashboard (README "Development").

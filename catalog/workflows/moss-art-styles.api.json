@@ -1,6 +1,6 @@
 {
  "workflow": "moss-art-styles",
- "graph_sha256": "960df39a9b158cd68f9a54acf6ba3d8389994b85e9c2640a0ac51c318110c4b8",
+ "graph_sha256": "afdc274b23a67ba17cd1555ea0d92edb24741b3d20acca651f4b26360b96032f",
  "frontend": "1.58.5",
  "prompt": {
   "9": {

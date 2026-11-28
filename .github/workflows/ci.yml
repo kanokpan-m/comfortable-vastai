@@ -37,10 +37,10 @@ jobs:
       - name: Lint shell and Python
         run: |
           for f in provis.sh lib/*.sh supervisor/*.sh; do bash -n "$f"; done
-          python -m py_compile tools/comfortable.py tools/comfortable_mcp.py tools/catalog.py tools/starters.py lib/tune.py comfyui_ext/__init__.py dashboard/server.py dashboard/comfortable/*.py
-      - name: Offline tests (CLI, fixer matching, store sync, MCP server, catalog)
+          python -m py_compile tools/comfortable.py tools/comfortable_mcp.py tools/catalog.py tools/starters.py tools/lora_review.py tools/comfortable_hub.py lib/tune.py comfyui_ext/__init__.py dashboard/server.py dashboard/comfortable/*.py
+      - name: Offline tests (CLI, fixer matching, store sync, MCP server, trainer, catalog)
         run: |
-          COMFORTABLE_WORKSPACE="$RUNNER_TEMP/unit" COMFORTABLE_HOME="$RUNNER_TEMP/home" python -m unittest tests/test_cli.py tests/test_fixer.py tests/test_store.py tests/test_mcp.py tests/test_starters.py tests/test_hub.py tests/test_create.py
+          COMFORTABLE_WORKSPACE="$RUNNER_TEMP/unit" COMFORTABLE_HOME="$RUNNER_TEMP/home" python -m unittest tests/test_cli.py tests/test_fixer.py tests/test_store.py tests/test_mcp.py tests/test_starters.py tests/test_hub.py tests/test_create.py tests/test_serene.py tests/test_kohya.py tests/test_review.py tests/test_autostop.py
           python tools/catalog.py check
       - name: Start the dashboard
         env:
@@ -59,4 +59,4 @@ jobs:
         run: python tests/api_test.py "$RUNNER_TEMP/ws"
       - name: Server log
         if: always()
-        run: cat "$RUNNER_TEMP/server.log"
+        run: cat "$RUNNER_TEMP/server.log" 2>/dev/null || echo "The dashboard never started (an earlier step failed)."

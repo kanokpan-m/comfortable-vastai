@@ -1,6 +1,6 @@
 {
  "workflow": "illustrious-artist-styles",
- "graph_sha256": "40f56dad081fb3ef0d2d78b3027ee77b3533f8ca1276973991134c35b5b845c3",
+ "graph_sha256": "753552cdb34bc5a08f35c526b25fc499f9ff82a517453bed7fceee4beb3a7c16",
  "frontend": "1.58.5",
  "prompt": {
   "2": {

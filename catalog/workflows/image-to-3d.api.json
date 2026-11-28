@@ -1,6 +1,6 @@
 {
  "workflow": "image-to-3d",
- "graph_sha256": "01c30278e1c4dcc1020e04f7a777278e5dd9b40d386f9d411c6492848716d837",
+ "graph_sha256": "31c55ae40868a7a5b2a2f70174228c75a37ab70d45d3aa6998e45b88660aa981",
  "frontend": "1.58.5",
  "prompt": {
   "3": {

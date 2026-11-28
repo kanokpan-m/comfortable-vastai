@@ -1,6 +1,6 @@
 {
  "workflow": "ltx23-lipsync",
- "graph_sha256": "92414d100cbd2dd25be3917e3d81b8656d587f03fe73376c9cbd6195a6b45923",
+ "graph_sha256": "d412aa4fc6b561c25c01f9f94d60c2cb12a8140e9ac1253e7c9249bbc6b4edd3",
  "frontend": "1.58.5",
  "prompt": {
   "269": {

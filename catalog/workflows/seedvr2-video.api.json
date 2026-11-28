@@ -1,6 +1,6 @@
 {
  "workflow": "seedvr2-video",
- "graph_sha256": "60c961b8a595e5804d82f7b9779b7e930157fd82ea7ccad6ab15a2bfc8d4fc8a",
+ "graph_sha256": "131745716fa03b58010bbb0236ef696e6cfba34b9ff8b71bf377a8ea574f38ab",
  "frontend": "1.58.5",
  "prompt": {
   "73": {

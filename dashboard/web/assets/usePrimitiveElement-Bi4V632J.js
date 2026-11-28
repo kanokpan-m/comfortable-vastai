@@ -1,0 +1,1 @@
+import{b as e}from"./Teleport-D4IO-Kb1.js";import{Qn as t,X as n}from"./Btn-C4Dijo0r.js";function r(){let r=t();return{primitiveElement:r,currentElement:n(()=>[`#text`,`#comment`].includes(r.value?.$el.nodeName)?r.value?.$el.nextElementSibling:e(r))}}export{r as t};

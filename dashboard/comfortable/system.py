@@ -115,6 +115,16 @@ async def monitor_loop(interval=2.0):
         await asyncio.sleep(interval)
 
 
+preview = {"at": 0.0, "type": "", "data": b""}  # the sampler's latest preview picture (Serene screen)
+
+
+def _keep_preview(data):
+    """ComfyUI's binary frames: 4 bytes event (1 = preview picture), 4 bytes format (1 JPEG, 2 PNG), the picture."""
+    if len(data) > 8 and int.from_bytes(data[:4], "big") == 1:
+        preview.update(at=time.time(), type="image/png" if int.from_bytes(data[4:8], "big") == 2 else "image/jpeg", data=bytes(data[8:]))
+        bus.publish("preview", {"at": preview["at"]}, throttle_key="preview", min_interval=0.3)
+
+
 async def comfy_ws_loop():
     """Relay ComfyUI's websocket (queue size, progress, errors) to the browser.
 
@@ -131,6 +141,9 @@ async def comfy_ws_loop():
                 _comfy_state["connected"] = True
                 bus.publish("comfy", dict(_comfy_state))
                 async for msg in ws:
+                    if msg.type == aiohttp.WSMsgType.BINARY:
+                        _keep_preview(msg.data)
+                        continue
                     if msg.type != aiohttp.WSMsgType.TEXT:
                         continue
                     ev = json.loads(msg.data)

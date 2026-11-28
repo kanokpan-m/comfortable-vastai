@@ -1,6 +1,6 @@
 {
  "workflow": "qwen21-edit",
- "graph_sha256": "ecaccc4da57db8fe7ce6453331ba223ffefa027d3cc18a2c03d2dbbace99cc57",
+ "graph_sha256": "028108e10a767f0b0b1eae0d67873c83efc7387d52f32d317a74d8e6363bf694",
  "frontend": "1.58.5",
  "prompt": {
   "461": {

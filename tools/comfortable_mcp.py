@@ -69,6 +69,8 @@ DASH_PORT, COMFY_PORT = 17890, 18188  # on the instance
 SSH_OPTS = ["-o", "LogLevel=ERROR", "-o", "StrictHostKeyChecking=accept-new", "-o", "ConnectTimeout=15", "-o", "BatchMode=yes"]
 NO_WINDOW = {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}
 OFFER_TTL = 1800  # an offer shown more than 30 minutes ago must be looked up again before renting
+POLL_SECONDS = 10  # wait_for_instance looks at Vast this often
+STALE_BOOT = 1800  # a rent or start longer ago than this isn't what is booting now (auto-stop, starts made elsewhere)
 JSON = dict[str, Any]
 
 if NO_WINDOW:
@@ -927,8 +929,12 @@ def rent_gpu(offer_id: int,
                         f"for about ${row['cost_per_hour']:.3f}/h, and call again with confirm=true only after a clear yes.")
     a = entry["args"]
     shared = cli.shared_data()
-    offers, _ = cli.search_offers(a, entry["machine"], cli.bad_hosts(shared), shared)
-    o = next((x for x in offers if x["id"] == offer_id), None)
+    # Ask for this machine only: the full search is cut at 400 offers and its edge shifts from call to call,
+    # which made offers that were still there look gone.
+    offers, _ = cli.search_offers(a, entry["machine"] or row.get("machine_id"), cli.bad_hosts(shared), shared)
+    # Vast gives a machine's offer a new id every few seconds: the machine and its GPU are what the user approved.
+    o = next((x for x in offers if x["id"] == offer_id), None) or next(
+        (x for x in offers if x.get("machine_id") == row.get("machine_id") and x["gpu_name"] == row["gpu"]), None)
     if not o:
         raise ToolError(f"Offer {offer_id} is gone (rented by someone else or now outside the filters). Nothing was rented: "
                         "run find_gpu again and show the user the new choice.")
@@ -954,43 +960,94 @@ def rent_gpu(offer_id: int,
     if not iid:
         raise ToolError(f"Vast didn't rent it: {r}")
     STATE["offers"].pop(offer_id, None)  # one approval, one rental
-    STATE["rented"][int(iid)] = {"machine_id": o["machine_id"], "gpu": o["gpu_name"], "measured": o["_measured"], "at": time.time()}
+    STATE["rented"][int(iid)] = {"machine_id": o["machine_id"], "gpu": o["gpu_name"], "measured": o["_measured"], "at": time.time(),
+                                 "kind": "rent"}
     return {"instance_id": iid, "gpu": o["gpu_name"], "cost_per_hour": round(o["_cost_h"], 4), "where": o.get("geolocation"),
             "installs_at_boot": ids or [], "bundles_at_boot": bundles or [],
             "next": "wait_for_instance(instance_id) - boot and provisioning take about 2-5 minutes"}
 
 
+KEEP_IT = "It may hold the user's models and outputs, so don't offer to destroy it."
+
+
+def _reset_boot(iid, kind=None, at=None):
+    """Time wait_for_instance's boot checks from `at` (now). kind is what began this boot: "rent", "start", or
+    None when this server didn't see it begin. What was seen of an earlier boot no longer counts."""
+    info = STATE["rented"].setdefault(int(iid), {})
+    info.update(at=at or time.time(), kind=kind)
+    info.pop("dash_at", None)
+    return info
+
+
+def _boot_record(iid, inst):
+    """The boot wait_for_instance is timing, renewed when it's out of date: after a start made by the CLI, the
+    phone hub or another server (cli.note_start), or when the instance is down although this boot was already
+    up or began long ago (it was stopped since, and maybe started again from Vast's console)."""
+    info = STATE["rented"].get(iid)
+    started = cli.last_start(iid)
+    if started and (info is None or started > info["at"]):
+        info = _reset_boot(iid, "start", started)
+    if info is None:
+        return _reset_boot(iid)
+    if inst.get("actual_status") != "running" and (
+            info.get("dash_at") or (info.get("kind") and time.time() - info["at"] > STALE_BOOT)):
+        return _reset_boot(iid)
+    return info
+
+
+def _boot_failed(inst, info, problem):
+    fresh = info.get("kind") == "rent"  # rented here and never came up: nothing of the user's is on it
+    reason = f"{'never started' if fresh else 'did not start'} ({problem})"
+    advice = ("It's still billed while it exists: ask the user, then manage_instance(destroy, confirm=true) and find_gpu "
+              "again (this machine is now skipped)." if fresh else
+              f"{KEEP_IT} Vast may still bring it up (a stopped instance's GPU can be rented by someone else meanwhile): "
+              "check its status in Vast's console (https://cloud.vast.ai/instances/) or call wait_for_instance again in a "
+              "few minutes, and tell the user.")
+    if inst.get("machine_id"):
+        cli.remember_bad(inst["machine_id"], inst.get("gpu_name"), f"container {reason}")
+        if not fresh:
+            advice += (f" find_gpu now skips machine {inst['machine_id']}; `comfortable.py hosts --forget "
+                       f"{inst['machine_id']}` undoes that if it comes up fine.")
+    return {"state": "failed", "instance_id": inst["id"], "reason": reason, "vast_status": inst.get("status_msg"),
+            "advice": advice}
+
+
 @tool("wait_for_instance", "Wait for an instance",
-      "Watch a new (or restarted) instance boot: image pull, provisioning, dashboard, then the host check "
+      "Watch a new or restarted instance boot: image pull, provisioning, dashboard, then the host check "
       "(VRAM, power limit, PCIe, disk, network). Connects to it when ready and benchmarks a GPU model you "
       "haven't measured (about 2 minutes, under $0.02). Returns 'waiting' if time runs out: call again. "
-      "A failed or poor host is remembered and skipped by find_gpu for 30 days.", read_only=False, idempotent=True)
+      "After a start Vast shows it 'exited' for a minute or two: that's booting. 'stopped' means nothing is "
+      "starting it. A host that doesn't start it within 8 minutes, or scores poor, is remembered and skipped by "
+      "find_gpu for 30 days.", read_only=False, idempotent=True)
 async def wait_for_instance(ctx: Context, instance_id: int, timeout_seconds: Annotated[int, Field(ge=10, le=900)] = 300,
                             benchmark: bool = True) -> JSON:
-    info = STATE["rented"].setdefault(int(instance_id), {"at": time.time()})
-    t0, phase = time.time(), "looking it up"
+    iid, t0, phase = int(instance_id), time.time(), "looking it up"
     while True:
-        inst = await run(lambda: next((i for i in cli.instances() if i["id"] == int(instance_id)), None))
+        inst = await run(lambda: next((i for i in cli.instances() if i["id"] == iid), None))
         if not inst:
             raise ToolError(f"Instance {instance_id} doesn't exist (destroyed?)")
+        info = _boot_record(iid, inst)
         state, age = inst.get("actual_status"), time.time() - info["at"]
         if state != "running":
-            gave_up = "stopped" in (inst.get("intended_status"), inst.get("next_state")) and age > 90
-            if gave_up or state in ("exited", "offline") or age > 480:
-                reason = f"never started (still {state or 'loading'} after {int(age)} s{', Vast stopped it' if gave_up else ''})"
-                if inst.get("machine_id"):
-                    cli.remember_bad(inst["machine_id"], inst.get("gpu_name"), f"container {reason}")
-                return {"state": "failed", "instance_id": instance_id, "reason": reason,
-                        "advice": "It's still billed while it exists: ask the user, then manage_instance(destroy, confirm=true) "
-                                  "and find_gpu again (this machine is now skipped)."}
-            phase = f"starting: {state or 'loading'} (pulling the image, booting)"
+            wants = (inst.get("intended_status"), inst.get("next_state"))
+            if "stopped" in wants and "running" not in wants and not (info.get("kind") and age <= cli.BOOT_TIMEOUT):
+                return {"state": "stopped", "instance_id": iid, "reason": f"stopped ({state or 'no status'}); nothing is starting it",
+                        "vast_status": inst.get("status_msg"),
+                        "advice": f"{KEEP_IT} Ask the user before starting it: manage_instance(start, confirm=true), then "
+                                  "wait_for_instance."}
+            problem = cli.boot_problem(inst, age)
+            if problem:
+                return _boot_failed(inst, info, problem)
+            phase = (f"starting again: Vast shows it {state} until the container is back (usually 1-2 minutes)"
+                     if state in ("exited", "offline") else f"starting: {state or 'loading'} (pulling the image, booting)")
         else:
             out = await run(cli.ssh, inst, "ls /.provisioning_complete /.provisioning_failed 2>/dev/null; "
                                            f"curl -fs -m 3 http://127.0.0.1:{DASH_PORT}/api/health >/dev/null && echo DASH_OK", 30) or ""
             if "provisioning_failed" in out:
                 logs = await run(cli.ssh, inst, "tail -n 30 /var/log/provisioning_comfortable.log", 30)
                 return {"state": "failed", "instance_id": instance_id, "reason": "provisioning failed", "log_tail": logs,
-                        "advice": "See instance_logs; destroying it needs the user's OK."}
+                        "advice": "See instance_logs; destroying it needs the user's OK." if info.get("kind") == "rent" else
+                                  f"See instance_logs. {KEEP_IT}"}
             if "DASH_OK" in out:
                 info.setdefault("dash_at", time.time())
                 h = await run(cli.dash, inst, "health/host", "GET", None, 30) or {}
@@ -1002,9 +1059,9 @@ async def wait_for_instance(ctx: Context, instance_id: int, timeout_seconds: Ann
         elapsed = time.time() - t0
         await ctx.report_progress(min(elapsed, timeout_seconds), timeout_seconds, phase)
         if elapsed >= timeout_seconds:
-            return {"state": "waiting", "instance_id": instance_id, "phase": phase, "seconds_since_rent": int(age),
+            return {"state": "waiting", "instance_id": instance_id, "phase": phase, "seconds_booting": int(age),
                     "next": "call wait_for_instance again"}
-        await asyncio.sleep(10)
+        await asyncio.sleep(POLL_SECONDS)
 
 
 async def _ready(ctx, inst, info, health, benchmark):
@@ -1013,7 +1070,8 @@ async def _ready(ctx, inst, info, health, benchmark):
     if health and health["score"] == "poor":
         cli.remember_bad(inst["machine_id"], inst.get("gpu_name"), "; ".join(health["warnings"]))
         out["advice"] = ("Poor host (skipped by find_gpu from now on). Tell the user; destroying it and renting another needs "
-                         "their OK (manage_instance destroy, then find_gpu / rent_gpu).")
+                         "their OK (manage_instance destroy, then find_gpu / rent_gpu)." if info.get("kind") == "rent" else
+                         f"Poor host (skipped by find_gpu from now on). Tell the user. {KEEP_IT}")
     if health is None:
         out["host_health_note"] = "The host check didn't finish in time; status or call_dashboard_api('health/host') later."
     try:
@@ -1027,7 +1085,7 @@ async def _ready(ctx, inst, info, health, benchmark):
             out["next"] = "install_progress(wait_seconds=300) to watch the boot-time install"
     except ToolError as exc:
         out["connect_error"] = str(exc)
-    if benchmark and info.get("measured") is False and (not health or health["score"] != "poor"):
+    if benchmark and info.get("kind") == "rent" and info.get("measured") is False and (not health or health["score"] != "poor"):
         if await run(cli.dash, inst, "benchmark/run", "POST", {}) is not None:
             out["benchmark"] = f"started: no benchmark of yours for the {inst.get('gpu_name')} yet (about 2 minutes)"
     return out
@@ -1035,8 +1093,8 @@ async def _ready(ctx, inst, info, health, benchmark):
 
 @tool("manage_instance", "Stop, start or destroy",
       "stop (GPU billing stops, disk is still billed; the GPU may be taken by someone else meanwhile), start "
-      "(billing resumes), or destroy (deletes the instance and everything on its disk: models, outputs; "
-      "irreversible). Only with confirm=true after the user approved this exact action.", destructive=True)
+      "(billing resumes; then wait_for_instance), or destroy (deletes the instance and everything on its disk: models, "
+      "outputs; irreversible). Only with confirm=true after the user approved this exact action.", destructive=True)
 def manage_instance(instance_id: int, action: Literal["stop", "start", "destroy"],
                     confirm: Annotated[bool, Field(description="true only after the user said yes to this action")] = False) -> JSON:
     inst = cli.pick_instance(instance_id)
@@ -1051,7 +1109,13 @@ def manage_instance(instance_id: int, action: Literal["stop", "start", "destroy"
             conn.close()
             STATE["conn"] = None
     result = cli.vast(action, "instance", str(instance_id), raw=False).strip()
-    return {"instance_id": instance_id, "action": action, "result": result}
+    out = {"instance_id": instance_id, "action": action, "result": result}
+    if action == "start":
+        # Time the boot from now, here and in whoever else waits for it (the phone hub, another server):
+        # timed from the rental, the minute or two it shows "exited" looked like a host that never started.
+        _reset_boot(instance_id, "start", cli.note_start(instance_id))
+        out["next"] = "wait_for_instance(instance_id): Vast shows it 'exited' for a minute or two while it starts again"
+    return out
 
 
 @tool("instance_logs", "Instance logs",

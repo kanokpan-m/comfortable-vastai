@@ -51,6 +51,11 @@ YOUTHFUL = re.compile(r"\b(loli\w*|shota\w*|child\w*|kids?|toddler|underage|mino
                       r"school\w*|student|uniform|chibi|cute girl|innocent|kawaii|aged? down|age[ -]?regression)\b", re.I)
 
 
+def graph_hash(path):
+    """sha256 of a starter graph, the same with LF or CRLF line endings (git checks files out either way)."""
+    return hashlib.sha256(path.read_bytes().replace(b"\r\n", b"\n")).hexdigest()
+
+
 def load():
     return json.loads((CATALOG / "catalog.json").read_text(encoding="utf-8"))
 
@@ -144,7 +149,7 @@ def problems(data):
             made_from = json.loads(api_doc.read_text(encoding="utf-8")).get("graph_sha256")
         except (OSError, ValueError):
             made_from = None
-        if made_from != hashlib.sha256(g.read_bytes()).hexdigest():
+        if made_from != graph_hash(g):
             out.append(f"{where}: {api_doc.name} is missing or older than the graph (the Create screen runs it): "
                        "uv run --script tools/starter_api.py " + w["id"])
         installs = {f["filename"].lower() for rid in requirements(packs, w.get("packs") or []) for f in packs[rid]["files"]}

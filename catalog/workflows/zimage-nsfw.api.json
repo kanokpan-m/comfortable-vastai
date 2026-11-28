@@ -1,6 +1,6 @@
 {
  "workflow": "zimage-nsfw",
- "graph_sha256": "c40027c23d67a7e487a99571c54a44707378c3ed7065e3f40995e3e88667b89a",
+ "graph_sha256": "6380adfde9de803a4d9fab16b8b3aee6a5993debbe98fa6a4d5ca1154a6251ae",
  "frontend": "1.58.5",
  "prompt": {
   "9": {

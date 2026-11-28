@@ -15,7 +15,7 @@ everything on the instance. 26 tools, all returning structured JSON.
 Registered for Claude Code at user scope:
 
 ```bash
-claude mcp add comfortable --scope user -- uv run --script D:\Projects\Apps\comfortable-vastai\tools\comfortable_mcp.py
+claude mcp add comfortable --scope user -- uv run --script E:\Projects\comfortable-vastai\tools\comfortable_mcp.py
 claude mcp remove comfortable --scope user     # to remove it
 claude mcp list                                # to check it connects
 ```
@@ -91,8 +91,8 @@ from the catalog in the checkout (sizes, VRAM, files) - use them before renting.
 | `list_instances(with_health)` | Your instances | `with_health` asks each running dashboard (slower). |
 | `find_gpu(for_setups, min_vram_gb, gpu, max_price, rank, disk_gb, download_gb, hours, keep_models, allow_slow, limit)` | Rank offers | Read-only. Real cost per hour, images/hour from the user's benchmarks (else estimated), hosts that are slow for their GPU, too pricey on bandwidth (> $10/TB down, > $20/TB up) or failed a host check in the last 30 days are hidden (`hidden` counts them). Remembers the offers for `rent_gpu` for 30 minutes. |
 | `rent_gpu(offer_id, confirm, install?, bundles?, label, env?)` | Rent | Only offers shown by `find_gpu` in this session; re-checked (gone or > 5% pricier → nothing rented); one rental per offer shown. `install` defaults to the `for_setups` of the search. Returns immediately. |
-| `wait_for_instance(instance_id, timeout_seconds=300, benchmark=true)` | After renting or starting | Phases: image pull, provisioning, dashboard, host check. `ready` (connected), `waiting` (call again) or `failed` (machine remembered as bad). Benchmarks GPU models the user hasn't measured (~2 min, < $0.02). |
-| `manage_instance(instance_id, action=stop|start|destroy, confirm)` | Billing changes | Without `confirm` it returns what to ask the user. |
+| `wait_for_instance(instance_id, timeout_seconds=300, benchmark=true)` | After renting or starting | Phases: image pull, provisioning, dashboard, host check. `ready` (connected), `waiting` (call again), `stopped` (nothing is starting it) or `failed` (not up within 8 minutes, or Vast gave up on it; the machine is remembered as bad). After a start Vast shows the instance `exited` for a minute or two: that's booting. A failed new rental's advice is to destroy it; a restarted one holds the user's models, so its advice is Vast's console or waiting, never destroying. Benchmarks GPU models the user hasn't measured on a new rental (~2 min, < $0.02). |
+| `manage_instance(instance_id, action=stop|start|destroy, confirm)` | Billing changes | Without `confirm` it returns what to ask the user. After `start`, `wait_for_instance`: its boot is timed from the start (also when started with the CLI or the phone hub). |
 | `instance_logs(instance_id?, lines)` | Debug boot | Provisioning log + dashboard log. |
 
 ## Gotchas and troubleshooting

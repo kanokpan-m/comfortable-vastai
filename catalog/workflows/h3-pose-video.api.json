@@ -1,6 +1,6 @@
 {
  "workflow": "h3-pose-video",
- "graph_sha256": "c303be86123d750d075f6f9bdf0a579c096b687bdefaf0d67802a3c36db4e423",
+ "graph_sha256": "b30122245ac285c316315253869f8d62dfa42a724f5cab058d8ef3ff05b9591d",
  "frontend": "1.58.5",
  "prompt": {
   "115": {

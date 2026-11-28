@@ -1,6 +1,6 @@
 {
  "workflow": "krea2-nsfw",
- "graph_sha256": "83c2d2084470050d6baedcaa93694381bb7b47346e843ac70517c2b9ac7a422b",
+ "graph_sha256": "fa27610e4f47108b852d0f44fb8cb3c9d72334f61d498c50a2dd46380971483b",
  "frontend": "1.58.5",
  "prompt": {
   "29": {

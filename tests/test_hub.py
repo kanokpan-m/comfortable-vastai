@@ -156,6 +156,35 @@ class Http(unittest.IsolatedAsyncioTestCase):
         r = await self.client.post("/hub/instances/7", json={"action": "reboot", "confirm": True})
         self.assertEqual(r.status, 400)
 
+    async def test_start_times_the_boot_from_now_and_only_ready_counts_as_ready(self):
+        await self.login()
+        cli = M.cli
+        saved = {name: getattr(cli, name) for name in ("pick_instance", "vast", "STARTS_FILE")}
+        cli.pick_instance = lambda iid: {"id": int(iid), "gpu_name": "RTX 3090", "actual_status": "exited", "dph_total": 0.25}
+        cli.vast = lambda *a, **k: "starting instance 7"
+        cli.STARTS_FILE = Path(tempfile.mkdtemp()) / "starts.json"
+        M.manage_instance = self.saved["manage_instance"]  # the real one, with Vast faked above
+
+        async def stopped(ctx, iid, **kw):
+            return {"state": "stopped", "reason": "stopped (exited); nothing is starting it", "advice": "ask the user"}
+        M.wait_for_instance = stopped
+        M.STATE["rented"][7] = {"at": time.time() - 11808, "kind": "rent", "dash_at": time.time() - 11700}
+        try:
+            r = await self.client.post("/hub/instances/7", json={"action": "start", "confirm": True})
+            self.assertEqual(r.status, 200)
+            info = M.STATE["rented"][7]
+            self.assertEqual(info["kind"], "start")
+            self.assertLess(time.time() - info["at"], 5)
+            self.assertNotIn("dash_at", info)
+            self.assertLess(time.time() - cli.last_start(7), 5)  # a wait in another process sees it too
+            hubobj = self.client.app["hub"]
+            await hubobj.runner
+            self.assertEqual((hubobj.task["state"], hubobj.task["phase"]), ("failed", "stopped (exited); nothing is starting it"))
+        finally:
+            for name, value in saved.items():
+                setattr(cli, name, value)
+            M.STATE["rented"].pop(7, None)
+
     async def test_no_instance_means_503_not_a_hang(self):
         await self.login()
         r = await self.client.get("/api/bootstrap")

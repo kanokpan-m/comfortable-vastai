@@ -65,7 +65,9 @@ BASE_QUERY = ("compute_cap>=800 cuda_max_good>=12.9 reliability>=0.98 inet_down>
 HOME = Path(env("HOME")) if env("HOME") else Path.home() / ".comfortable"
 BAD_HOSTS_FILE = HOME / "bad_hosts.json"
 SHARED_CACHE = HOME / "shared.json"
+STARTS_FILE = HOME / "starts.json"  # when each instance was last started again (note_start)
 BAD_HOST_DAYS = 30
+BOOT_TIMEOUT = 480  # seconds: a healthy host pulls the image and starts the container within a few minutes
 SHARED_MAX_AGE = 6 * 3600
 # A host scoring below this share of the usual score for its GPU model is power-limited, throttled
 # or badly cooled (e.g. RTX 5090 hosts range from ~100 to ~205 with half the memory bandwidth).
@@ -841,10 +843,12 @@ def cmd_rent(a):
         env["COMFORTABLE_MODEL_VOLUME"] = VOLUME_MOUNT
     shared = shared_data(a.refresh)
     bad = bad_hosts(shared)
-    offers, hidden = search_offers(a, machine, bad, shared)
-    if a.offer:
+    offers, hidden = search_offers(a, machine or a.machine, bad, shared)
+    if a.offer or a.machine:
         # Exactly the offer the user approved, or nothing: never fall through to one they haven't seen.
-        offers = [o for o in offers if o["id"] == a.offer]
+        # Vast's search doesn't return the same offers (or ids) from one call to the next, so --machine,
+        # the id that stays, is the sure way to name one.
+        offers = [o for o in offers if o["id"] == a.offer or (a.machine and o.get("machine_id") == a.machine)]
         if not offers:
             die(f"offer {a.offer} is no longer available (rented by someone else, or now outside your filters). "
                 "Nothing was rented; run `comfortable offers` again and pick another.")
@@ -858,7 +862,7 @@ def cmd_rent(a):
             (", or the volume's machine is busy" if machine else ", or drop --keep-models: few machines offer volumes" if a.keep_models else "") + ")"
             + (f". {describe_hidden(hidden, a)}" if describe_hidden(hidden, a) else ""))
     env_args = " ".join(f"-e {k}={v}" for k, v in env.items())
-    tries = 1 + (a.max_swaps if a.auto_swap and not a.offer else 0)  # --offer: no swaps to unseen hosts
+    tries = 1 + (a.max_swaps if a.auto_swap and not (a.offer or a.machine) else 0)  # --offer: no swaps to unseen hosts
     spent = 0.0
     for attempt in range(tries):
         offers = [o for o in offers if str(o["machine_id"]) not in bad]
@@ -930,23 +934,54 @@ def cmd_rent(a):
         return
 
 
+def note_start(iid):
+    """Remember that an instance was just started again, so whoever waits for it next (the MCP server,
+    the phone hub) times its boot from now instead of from when it was rented. Returns that time."""
+    now = time.time()
+    data = {k: v for k, v in load_json(STARTS_FILE, {}).items() if isinstance(v, (int, float)) and now - v < 86400}
+    data[str(iid)] = now
+    try:
+        save_json(STARTS_FILE, data)
+    except OSError:  # the start itself went through; only a later wait's timing is less precise
+        pass
+    return now
+
+
+def last_start(iid):
+    """When note_start last saw the instance started (by this CLI, the MCP server or the phone hub), or None."""
+    v = load_json(STARTS_FILE, {}).get(str(iid))
+    return v if isinstance(v, (int, float)) else None
+
+
+def boot_problem(inst, age, boot_timeout=BOOT_TIMEOUT):
+    """Why an instance that isn't running `age` seconds after it was rented or started hasn't come up,
+    or None while it may still be booting. A healthy host pulls the image and starts within a few
+    minutes. Vast marks hosts that can't create the container as next_state/intended_status "stopped"
+    while still "loading". Right after a start it shows "exited" (or "offline") for a minute or two
+    with intended_status/next_state already "running": that is booting too, not a failure."""
+    state = inst.get("actual_status")
+    wants = (inst.get("intended_status"), inst.get("next_state"))
+    restarting = state in ("exited", "offline") and "running" in wants
+    gave_up = "stopped" in wants and not restarting and age > 90
+    if gave_up or age > boot_timeout:
+        return f"still {state or 'loading'} after {int(age)} s" + (", Vast stopped it" if gave_up else "")
+    return None
+
+
 class HostFailed(Exception):
     """The host never got the instance running (stuck loading, or Vast gave up on it)."""
 
 
-def wait_ready(iid, timeout=900, boot_timeout=480):
+def wait_ready(iid, timeout=900, boot_timeout=BOOT_TIMEOUT):
     t0 = time.time()
     inst = None
     while time.time() - t0 < timeout:
         inst = next((i for i in instances() if i["id"] == int(iid)), None)
         state = inst and inst.get("actual_status")
         if inst and state != "running":
-            # A healthy host pulls the image and starts within a few minutes. Vast marks hosts that
-            # can't create the container as next_state/intended_status "stopped" while still "loading".
-            gave_up = "stopped" in (inst.get("intended_status"), inst.get("next_state")) and time.time() - t0 > 90
-            if gave_up or state in ("exited", "offline") or time.time() - t0 > boot_timeout:
-                raise HostFailed(f"never started (still {state or 'loading'} after {int(time.time() - t0)} s"
-                                 + (", Vast stopped it" if gave_up else "") + ")")
+            problem = boot_problem(inst, time.time() - t0, boot_timeout)
+            if problem:
+                raise HostFailed(f"never started ({problem})")
         if inst and state == "running":
             out = ssh(inst, "ls /.provisioning_complete /.provisioning_failed 2>/dev/null; curl -fs -m 3 http://127.0.0.1:17890/api/health >/dev/null && echo DASH_OK", timeout=30) or ""
             if "DASH_OK" in out:
@@ -1083,6 +1118,8 @@ def cmd_fix(a):
 def cmd_simple(action):
     def run(a):
         print(vast(f"{action}", "instance", str(a.id), raw=False).strip())
+        if action == "start":
+            note_start(int(a.id))  # a wait in the MCP server or the phone hub times the boot from now
     return run
 
 
@@ -1166,6 +1203,7 @@ def main():
     add_offer_args(p)
     p.add_argument("--bundles", help="bundles to auto-install, comma separated")
     p.add_argument("--offer", type=int, help="rent exactly this offer id (from `comfortable offers`), or nothing if it's gone")
+    p.add_argument("--machine", type=int, help="rent the offer on this machine id (machine_id in `offers --json`), or nothing if it's gone")
     p.add_argument("--auto-swap", action="store_true", help="if the host check fails, destroy it and rent the next best host")
     p.add_argument("--max-swaps", type=int, default=2)
     p.add_argument("--no-bench", action="store_true", help="don't benchmark GPU models you haven't measured yet")

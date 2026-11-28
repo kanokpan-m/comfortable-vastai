@@ -1,6 +1,6 @@
 {
  "workflow": "anima-inpaint",
- "graph_sha256": "1c18faaeeb8314c3a630de2dfb486eb7feaf0fb3b3511f84570b64d1e59e4ad7",
+ "graph_sha256": "7e089da7e5a864b0c04c42b9f36c142912ea498f5a24356acf3b66d6d6e0d1ca",
  "frontend": "1.58.5",
  "prompt": {
   "46": {

@@ -56,4 +56,7 @@ export async function loadHubCatalog() {
   return hub.catalog
 }
 
+// Screens that work through the hub with no GPU connected.
+export const HUB_VIEWS = ['start', 'saved', 'review']
+
 export const settingUp = (task) => !!task && ['starting', 'installing'].includes(task.state)

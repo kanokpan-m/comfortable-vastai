@@ -151,7 +151,7 @@ async def _download_speed():
         return size / (time.perf_counter() - t)
     except Exception as exc:
         log.info("Network probe failed: %s", exc)
-        return None
+        return 0.0  # tried and got nothing: the host can't reach the model sites
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
@@ -219,6 +219,11 @@ async def run():
     if net:
         add("Download", f"{net / 1e6:.0f} MB/s", net >= 50e6, "Hugging Face CDN, 16 connections",
             f"Downloads run at only {net / 1e6:.0f} MB/s.")
+    elif net is not None:
+        # Seen on a host listed as California that sat behind China's firewall: nothing could be installed.
+        severe = True
+        add("Download", "failed", False, "Hugging Face CDN, 16 connections",
+            "This host can't download from Hugging Face (blocked or filtered network): models can't be installed here.")
     if gpu and ram_total:
         add("RAM vs VRAM", f"{human_size(ram_total)} / {human_size(gpu['vram_total'])}", ram_total >= gpu["vram_total"] * 1.5,
             "RAM should be at least 1.5× VRAM for offloading big models",
