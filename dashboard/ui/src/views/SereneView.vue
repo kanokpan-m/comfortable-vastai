@@ -152,12 +152,14 @@ function ownTags(l) {
   const out = []
   const add = (t) => {
     const k = tagKey(t)
-    if (!k || seen.has(k) || NOT_OWN.has(k) || (known.size ? known.has(k) : !/_/.test(t))) return
+    if (!k || seen.has(k) || NOT_OWN.has(k) || known.has(k)) return
     seen.add(k)
     out.push(t.trim())
   }
   for (const w of lib(l.name)?.trigger_words || []) splitTags(w).forEach(add)
-  for (const [t, n] of loraMeta[l.name]?.tags || []) if (n >= 2) add(t)
+  // From the file, only tokens written with underscores (veera_wings, yue_arena_of_valor): captions write
+  // ordinary tags with spaces, and the tag list misses some of those (looking away, beige background).
+  for (const [t, n] of loraMeta[l.name]?.tags || []) if (n >= 2 && /_/.test(t)) add(t)
   return out
 }
 const loraTags = computed(() => f.loras.map((l, i) => ({ lora: l, color: LORA_COLORS[i % LORA_COLORS.length], tags: ownTags(l), on: l.on !== false && l.tags !== false })))
