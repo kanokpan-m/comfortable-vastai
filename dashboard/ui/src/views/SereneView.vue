@@ -1,5 +1,5 @@
 <script setup>
-import { computed, onMounted, reactive, ref, watch } from 'vue'
+import { computed, onMounted, reactive, ref, shallowRef, watch } from 'vue'
 import { onKeyStroke } from '@vueuse/core'
 import {
   Feather, ImagePlus, X, Plus, ChevronDown, LoaderCircle, Square, Download, Layers, SlidersHorizontal, CircleAlert, Shuffle,
@@ -18,6 +18,8 @@ import MaskPainter from '../components/MaskPainter.vue'
 import ModelThumb from '../components/ModelThumb.vue'
 import ModelPicker from '../components/ModelPicker.vue'
 import SereneViewer from '../components/SereneViewer.vue'
+import PromptBox from '../components/PromptBox.vue'
+import { effectivePrompt, parseTagList, splitTags, tagKey } from '../lib/prompt'
 
 // One screen for every image model: settings on the left, pictures on the right. Pick a model, type,
 // press Generate (or Ideate for quick drafts to choose from), then Keep or Upscale the ones you like.
@@ -44,7 +46,7 @@ const blank = () => ({
   model: '', family: '', edit: false, prompt: '', negative: '', aspect: '3:4', width: 0, height: 0, count: 1, fast: false, draft: false,
   loras: [], vae: '', steps: null, cfg: null, sampler: '', scheduler: '', seed: 0, randomSeed: true,
   image: '', mask: '', denoise: 0.6, controls: [], references: [], referenceStrength: 0.8, replace: false,
-  ideas: 6, upscaler: '', upscaleDenoise: 0.35, tile: 'm', v: 2,
+  ideas: 6, upscaler: '', upscaleDenoise: 0.35, tile: 'm', v: 2, groupsOff: [], negGroupsOff: [],
 })
 const saved = (() => { try { return JSON.parse(localStorage.getItem(KEY) || '{}') } catch { return {} } })()
 if (saved.v !== 2) saved.replace = false // pressing Generate again now queues more instead of replacing
@@ -115,10 +117,64 @@ const lorasOn = computed(() => f.loras.filter((l) => l.on !== false).length)
 function toggleLora(l) {
   const i = f.loras.findIndex((x) => x.name === l.name)
   if (i >= 0) return f.loras.splice(i, 1)
-  f.loras.push({ name: l.name, strength: 0.8, title: l.title, on: true })
+  f.loras.push({ name: l.name, strength: 0.8, title: l.title, on: true, tags: true })
   const missing = (l.words || []).filter((w) => !f.prompt.includes(w))
   if (missing.length) f.prompt = `${missing.join(', ')}${f.prompt ? `, ${f.prompt}` : ''}`
 }
+
+// ---- tags: the Danbooru list for autocomplete, and each LoRA's own tags ---------------------------------------
+// A LoRA's own tags are the words it was trained on that Danbooru does not know (its trigger and concept
+// tags: veera, veera_wings), from its file and its library trigger words. They are coloured in the prompt,
+// offered first while typing, and left out of the prompt when the LoRA or its tags are switched off.
+const tagList = shallowRef([])
+const danbooru = computed(() => new Set(tagList.value.map((t) => tagKey(t.name))))
+onMounted(async () => {
+  try {
+    const res = await fetch(api.url('serene/tags'))
+    if (res.ok) tagList.value = parseTagList(await res.text())
+  } catch { /* offline: no autocomplete from Danbooru, the LoRAs' tags still work */ }
+})
+const loraMeta = reactive({}) // file name -> {tags: [[tag, pictures]]} | {error}
+watch(() => f.loras.map((l) => l.name), (names) => {
+  for (const n of names) {
+    if (loraMeta[n]) continue
+    loraMeta[n] = { tags: [] }
+    api.get('serene/lora-tags', { name: n }).then((m) => (loraMeta[n] = m)).catch((e) => (loraMeta[n] = { tags: [], error: e.message }))
+  }
+}, { immediate: true })
+const LORA_COLORS = ['#f59e0b', '#22c55e', '#ec4899', '#a855f7', '#06b6d4', '#ef4444', '#84cc16', '#6366f1']
+// rating and quality words captions often carry: never a LoRA's own
+const NOT_OWN = new Set(['general', 'sensitive', 'questionable', 'explicit', 'safe', 'nsfw', 'sfw', 'masterpiece', 'best quality',
+  'amazing quality', 'high quality', 'good quality', 'normal quality', 'low quality', 'worst quality', 'very aesthetic', 'aesthetic', 'newest', 'recent'])
+function ownTags(l) {
+  const known = danbooru.value
+  const seen = new Set()
+  const out = []
+  const add = (t) => {
+    const k = tagKey(t)
+    if (!k || seen.has(k) || NOT_OWN.has(k) || (known.size ? known.has(k) : !/_/.test(t))) return
+    seen.add(k)
+    out.push(t.trim())
+  }
+  for (const w of lib(l.name)?.trigger_words || []) splitTags(w).forEach(add)
+  for (const [t, n] of loraMeta[l.name]?.tags || []) if (n >= 2) add(t)
+  return out
+}
+const loraTags = computed(() => f.loras.map((l, i) => ({ lora: l, color: LORA_COLORS[i % LORA_COLORS.length], tags: ownTags(l), on: l.on !== false && l.tags !== false })))
+const marks = computed(() => loraTags.value.map((x) => ({ label: x.lora.title, color: x.color, on: x.on, keys: new Set(x.tags.map(tagKey)) })))
+const extraTags = computed(() => loraTags.value.flatMap((x) => x.tags.map((t) => ({ name: t, source: short(x.lora.title), color: x.color }))))
+// tags of LoRAs that are off, unless a LoRA that is on claims them too
+const dropped = computed(() => {
+  const keep = new Set(marks.value.filter((m) => m.on).flatMap((m) => [...m.keys]))
+  return new Set(marks.value.filter((m) => !m.on).flatMap((m) => [...m.keys]).filter((k) => !keep.has(k)))
+})
+const inPrompt = computed(() => new Set(splitTags(f.prompt.replace(/\n/g, ',')).map(tagKey)))
+function addTag(t) {
+  const body = f.prompt.replace(/[\s,]+$/, '')
+  f.prompt = body ? `${body}, ${t}` : t
+}
+const sentPrompt = computed(() => effectivePrompt(f.prompt, { off: f.groupsOff, drop: dropped.value }))
+const promptChanged = computed(() => sentPrompt.value !== effectivePrompt(f.prompt))
 
 // ---- size -----------------------------------------------------------------------------------------------------
 const ASPECTS = { '1:1': 1, '3:4': 3 / 4, '2:3': 2 / 3, '9:16': 9 / 16, '4:3': 4 / 3, '3:2': 3 / 2, '16:9': 16 / 9 }
@@ -207,7 +263,10 @@ const problems = computed(() => {
 })
 function request() {
   const r = {
-    model: f.model, folder: picked.value?.folder, family: familyId.value, prompt: f.prompt, negative: f.negative, width: f.width, height: f.height,
+    model: f.model, folder: picked.value?.folder, family: familyId.value, prompt: sentPrompt.value,
+    negative: effectivePrompt(f.negative, { off: f.negGroupsOff }), width: f.width, height: f.height,
+    // what was typed (groups, LoRA tags) for "Use its settings"; stays in the browser
+    source: { prompt: f.prompt, negative: f.negative, groupsOff: [...f.groupsOff], negGroupsOff: [...f.negGroupsOff] },
     count: f.count, fast: f.fast && !!fam.value?.fast, draft: f.draft && !!fam.value?.draft, replace: f.replace,
     loras: f.loras.filter((l) => l.on !== false).map((l) => ({ name: l.name, strength: Number(l.strength) })), vae: f.vae || undefined,
     steps: f.steps || undefined, cfg: f.cfg ?? undefined, sampler: f.sampler || undefined, scheduler: f.scheduler || undefined,
@@ -219,7 +278,8 @@ function request() {
   return r
 }
 async function queue(req, kind) {
-  const r = await api.post('serene/run', req)
+  const { source, ...body } = req
+  const r = await api.post('serene/run', body)
   const keep = { ...req }
   delete keep.runs
   delete keep.replace
@@ -338,9 +398,12 @@ async function use(t, as) {
 function useSettings(t) {
   viewing.value = -1
   const r = t.job.req || {}
+  const typed = r.source || {}
   if (r.model) pickModel(r.model)
   Object.assign(f, {
-    family: r.family && !picked.value?.family ? r.family : f.family, prompt: r.prompt ?? f.prompt, negative: r.negative ?? f.negative,
+    family: r.family && !picked.value?.family ? r.family : f.family,
+    prompt: typed.prompt ?? r.prompt ?? f.prompt, negative: typed.negative ?? r.negative ?? f.negative,
+    groupsOff: typed.groupsOff || [], negGroupsOff: typed.negGroupsOff || [],
     loras: (r.loras || []).map((l) => ({ ...l, title: lib(l.name)?.name || short(l.name), on: true })), fast: !!r.fast, vae: r.vae || '',
     steps: r.steps || null, cfg: r.cfg ?? null, sampler: r.sampler || '', scheduler: r.scheduler || '', seed: t.job.seed, randomSeed: false,
   })
@@ -446,14 +509,18 @@ async function setHighvram(on) {
           <!-- Prompt --------------------------------------------------------------------------------------------- -->
           <section>
             <p class="mb-1.5 text-xs font-medium text-fg2">{{ f.edit ? 'What to change' : 'Prompt' }}</p>
-            <textarea v-model="f.prompt" rows="5" :placeholder="f.edit ? 'make it night · change the dress to red, keep everything else' : 'What to make'"
-                      class="w-full resize-y rounded-xl border border-subtle bg-card px-3 py-2 text-sm leading-relaxed outline-none focus:border-primary" aria-label="Prompt" />
+            <PromptBox v-model="f.prompt" v-model:off="f.groupsOff" :rows="5" label="Prompt" :marks="marks" :tags="tagList" :extra="extraTags"
+                       :placeholder="f.edit ? 'make it night · change the dress to red, keep everything else' : 'What to make. Tags complete as you type; a line starting with <name begins a group you can switch off.'" />
+            <details v-if="promptChanged" class="mt-1 text-xs">
+              <summary class="cursor-pointer text-fg2 hover:text-fg">What the model gets</summary>
+              <p class="mt-1 break-words rounded-lg bg-panel px-2.5 py-1.5 text-fg2">{{ sentPrompt || '(empty)' }}</p>
+            </details>
             <template v-if="fam && fam.negative !== 'zero'">
               <button class="mt-1 flex items-center gap-1 text-xs text-fg2 hover:text-fg" :aria-expanded="open.negative" @click="open.negative = !open.negative">
                 <ChevronRight class="size-3.5 transition-transform" :class="open.negative && 'rotate-90'" /> Negative prompt<span v-if="f.negative && !open.negative" class="text-muted">· set</span>
               </button>
               <div v-if="open.negative" class="mt-1.5">
-                <textarea v-model="f.negative" rows="2" :placeholder="fam.default_negative" class="w-full rounded-lg border border-subtle bg-card px-3 py-2 text-sm outline-none focus:border-primary" aria-label="Negative prompt" />
+                <PromptBox v-model="f.negative" v-model:off="f.negGroupsOff" :rows="2" label="Negative prompt" :tags="tagList" :placeholder="fam.default_negative" />
                 <Btn v-if="fam.default_negative && !f.negative" size="sm" variant="ghost" @click="f.negative = fam.default_negative">Use the usual one</Btn>
               </div>
             </template>
@@ -485,6 +552,7 @@ async function setHighvram(on) {
                             :width="120" small class="aspect-[4/5] w-11 shrink-0 overflow-hidden rounded-lg transition" :class="l.on === false && 'opacity-40 grayscale'" />
                 <div class="min-w-0 flex-1">
                   <div class="flex items-start gap-1.5">
+                    <span class="mt-[7px] size-2 shrink-0 rounded-full" :style="{ background: loraTags[i]?.color }" title="Its tags are marked in this colour in the prompt" />
                     <p class="min-w-0 flex-1 truncate pt-0.5 text-[13px] font-medium" :class="l.on === false && 'text-muted line-through decoration-1'" :title="l.name">{{ l.title }}</p>
                     <button role="switch" :aria-checked="l.on !== false" :aria-label="`${l.title} on`" :title="l.on === false ? 'Off: not used. Click to switch on.' : 'On. Click to switch off without removing it.'"
                             class="relative mt-0.5 h-4 w-7 shrink-0 rounded-full transition-colors" :class="l.on === false ? 'bg-selected' : 'bg-primary'" @click="l.on = l.on === false">
@@ -496,6 +564,20 @@ async function setHighvram(on) {
                     <input v-model.number="l.strength" type="range" min="-1" max="2" step="0.05" class="min-w-0 flex-1 accent-[var(--primary)]" :aria-label="`${l.title} strength`" />
                     <input v-model.number="l.strength" type="number" step="0.05" class="h-6 w-14 rounded border border-subtle bg-panel px-1 text-right tabular" aria-label="Strength" />
                   </label>
+                  <div v-if="loraTags[i]?.tags.length" class="mt-1.5 flex flex-wrap items-center gap-1">
+                    <button role="switch" :aria-checked="loraTags[i].on" :aria-label="`${l.title} tags in the prompt`" :disabled="l.on === false"
+                            :title="l.on === false ? 'The LoRA is off, so its tags are left out too.' : l.tags === false ? 'Tags off: left out of the prompt. Click to use them.' : 'Tags on. Click to leave them out of the prompt.'"
+                            class="flex h-5 items-center gap-1 rounded-md px-1.5 text-[11px] font-medium disabled:opacity-60"
+                            :class="loraTags[i].on ? 'bg-primary-soft text-primary-hover' : 'bg-selected text-muted line-through'" @click="l.tags = l.tags === false">
+                      Tags {{ loraTags[i].on ? 'on' : 'off' }}
+                    </button>
+                    <button v-for="t in loraTags[i].tags.slice(0, l.showAll ? 60 : 8)" :key="t"
+                            class="h-5 max-w-full truncate rounded-md border px-1.5 text-[11px]"
+                            :class="inPrompt.has(tagKey(t)) ? 'border-transparent text-fg' : 'border-dashed border-subtle text-fg2 hover:text-fg'"
+                            :style="inPrompt.has(tagKey(t)) ? { background: `color-mix(in srgb, ${loraTags[i].color} 26%, transparent)` } : {}"
+                            :title="inPrompt.has(tagKey(t)) ? 'In the prompt' : 'Add to the prompt'" :disabled="inPrompt.has(tagKey(t))" @click="addTag(t)">{{ t }}</button>
+                    <button v-if="loraTags[i].tags.length > 8" class="h-5 px-1 text-[11px] text-fg2 hover:text-fg" @click="l.showAll = !l.showAll">{{ l.showAll ? 'fewer' : `+${loraTags[i].tags.length - 8}` }}</button>
+                  </div>
                 </div>
               </li>
             </ul>

@@ -54,7 +54,12 @@ https://raw.githubusercontent.com/kanokpan-m/comfortable-vastai/refs/heads/main/
   MOSS-Image. The graph is built for you with the same node ids every run, so ComfyUI reloads and
   re-encodes nothing that didn't change; Fast uses the model's speed LoRA, Draft the tiny VAE, and
   the sampler's preview shows while it works. "Instance speed" keeps models on the GPU between
-  pictures.
+  pictures. The prompt box completes Danbooru tags as you type (the a1111 tag-autocomplete list,
+  fetched once onto the instance) and offers each added LoRA's own tags first (read from the LoRA
+  file's training tags); those tags are marked in their LoRA's colour, and a LoRA's tags are left out
+  of the prompt when the LoRA or its "Tags" switch is off. A line starting with `<name` begins a group
+  (until a blank line or the next `<name`); groups are listed under the prompt, each with a switch,
+  and a group that is off is left out. "What the model gets" shows the prompt actually sent.
 - **Train a LoRA.** From Serene: make a dataset from your pictures (sized on upload, a caption
   each), pick the model, press Train; the finished LoRA lands in `models/loras`, ready to use.
   SDXL-family models (Illustrious, NoobAI, Pony) train with kohya's sd-scripts v0.13.1, installed
@@ -189,7 +194,7 @@ the folder to `~/.claude/skills/comfortable/`).
 | `lib/update.sh` | Update in place: swaps `/opt/comfortable` for the latest `COMFORTABLE_REF` and restarts the dashboard. |
 | `comfyui_ext/` | The ComfyUI extension: proxies `/comfortable/*` to the dashboard and adds the Comfortable tab and workflow-load check. |
 | `dashboard/server.py` | Dashboard entry point (aiohttp, runs in ComfyUI's venv; binds 127.0.0.1:17890 behind the portal). |
-| `dashboard/comfortable/` | Backend: `store` (SQLite + incremental MongoDB sync, schema v3), `schema` (document shapes), `sources` (Civitai / Hugging Face), `downloads` (aria2 queue with resume + SHA-256 checks), `models`, `workflows`, `fixer` (model and node-pack resolution), `manager` (ComfyUI-Manager, legacy or built-in `/v2` API), `catalog` (suggestions and starter workflows), `create` (the Create screen: starter forms and runs), `serene` (the Serene screen: builds the ComfyUI graph from a form), `trainer` (LoRA training datasets and runs), `kohya` (SDXL LoRA training with sd-scripts: dataset files, commands, run control), `bundles` (training bundles: upload, hashes, checks), `speedup` (instance speed settings), `library`, `health`, `bench`, `autostop`, `backup`, `updater`, `system`, `gallery`, `api` / `api_more` / `api_catalog` / `api_create` / `api_serene` (routes), `events` (SSE). |
+| `dashboard/comfortable/` | Backend: `store` (SQLite + incremental MongoDB sync, schema v3), `schema` (document shapes), `sources` (Civitai / Hugging Face), `downloads` (aria2 queue with resume + SHA-256 checks), `models`, `workflows`, `fixer` (model and node-pack resolution), `manager` (ComfyUI-Manager, legacy or built-in `/v2` API), `catalog` (suggestions and starter workflows), `create` (the Create screen: starter forms and runs), `serene` (the Serene screen: builds the ComfyUI graph from a form), `prompt_tags` (the prompt box's Danbooru tag list and LoRA training tags), `trainer` (LoRA training datasets and runs), `kohya` (SDXL LoRA training with sd-scripts: dataset files, commands, run control), `bundles` (training bundles: upload, hashes, checks), `speedup` (instance speed settings), `library`, `health`, `bench`, `autostop`, `backup`, `updater`, `system`, `gallery`, `api` / `api_more` / `api_catalog` / `api_create` / `api_serene` (routes), `events` (SSE). |
 | `catalog/` | The "Suggested by AI" catalog (`catalog.json`), starter workflow graphs (`workflows/`) and the recipes that build them from ComfyUI's official templates (`starters.json`). See [catalog/README.md](catalog/README.md). |
 | `docs/database.md` | The MongoDB / SQLite layout and how instances sync. |
 | `docs/training.md` | LoRA training: the sd-scripts install, run options, training bundles, run control and the routes. |

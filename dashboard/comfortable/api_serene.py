@@ -4,7 +4,7 @@ import asyncio
 
 from aiohttp import web
 
-from . import bundles, create, serene, speedup, system, trainer
+from . import bundles, create, prompt_tags, serene, speedup, system, trainer
 from .api import _body, file_response, ok
 
 routes = web.RouteTableDef()
@@ -47,6 +47,22 @@ async def serene_preview(request):
     if not p["data"]:
         raise web.HTTPNotFound()
     return web.Response(body=p["data"], content_type=p["type"], headers={"Cache-Control": "no-store"})
+
+
+@routes.get("/api/serene/tags")
+async def serene_tags(request):
+    """The Danbooru tag list for the prompt box's autocomplete (CSV: tag, category, posts, aliases)."""
+    path = await prompt_tags.danbooru_file()
+    resp = web.Response(body=path.read_bytes(), content_type="text/csv", charset="utf-8",
+                        headers={"Cache-Control": "max-age=86400"})
+    resp.enable_compression()  # 3.5 MB of CSV is about 1.2 MB gzipped
+    return resp
+
+
+@routes.get("/api/serene/lora-tags")
+async def serene_lora_tags(request):
+    """The tags a LoRA was trained with, from its file: ?name=<file under models/loras>."""
+    return ok(prompt_tags.lora_tags(request.query.get("name", "")))
 
 
 @routes.get("/api/serene/speed")

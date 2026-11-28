@@ -359,3 +359,48 @@ class TrainerTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class PromptTagTests(unittest.TestCase):
+    """The prompt box's tags (prompt_tags.py): a LoRA's trained tags read from its file header."""
+
+    def setUp(self):
+        import json
+        import struct
+        from comfortable import prompt_tags
+        self.pt = prompt_tags
+        self.dir = Path(tempfile.mkdtemp())
+        self.saved = prompt_tags.config.MODELS_DIR
+        prompt_tags.config.MODELS_DIR = self.dir
+        (self.dir / "loras" / "sub").mkdir(parents=True)
+        freq = {"1_full": {"veera": 5, "veera_hair ||| pink hair": 3, "general": 5},
+                "2_closeups": {"veera_wings": 2, "veera": 1, "veera_cuffs |||  ||| portrait": 1}}
+        head = json.dumps({"__metadata__": {"ss_tag_frequency": json.dumps(freq), "ss_num_train_images": "9",
+                                            "ss_sd_model_name": "amanatsu.safetensors"}}).encode()
+        (self.dir / "loras" / "sub" / "veera.safetensors").write_bytes(struct.pack("<Q", len(head)) + head)
+        (self.dir / "loras" / "bare.safetensors").write_bytes(struct.pack("<Q", 2) + b"{}")
+
+    def tearDown(self):
+        self.pt.config.MODELS_DIR = self.saved
+
+    def test_tags_counted_across_folders_and_split_at_separators(self):
+        out = self.pt.lora_tags("sub/veera.safetensors")
+        tags = dict(out["tags"])
+        self.assertEqual(tags["veera"], 6)
+        self.assertEqual(tags["veera_hair"], 3)
+        self.assertEqual(tags["pink hair"], 3)
+        self.assertEqual(tags["veera_cuffs"], 1)
+        self.assertNotIn("", tags)
+        self.assertEqual(tuple(out["tags"][0]), ("veera", 6))  # the most common first
+        self.assertEqual((out["pictures"], out["base"]), ("9", "amanatsu.safetensors"))
+
+    def test_file_without_metadata(self):
+        self.assertEqual(self.pt.lora_tags("bare.safetensors")["tags"], [])
+
+    def test_only_files_inside_the_lora_folder(self):
+        with self.assertRaises(ValueError):
+            self.pt.lora_tags("../loras/sub/veera.safetensors/../../../x.safetensors")
+        with self.assertRaises(ValueError):
+            self.pt.lora_tags("sub/veera.ckpt")
+        with self.assertRaises(FileNotFoundError):
+            self.pt.lora_tags("nope.safetensors")
