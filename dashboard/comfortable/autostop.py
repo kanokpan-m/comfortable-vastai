@@ -32,7 +32,7 @@ _sends = {"open": 0, "last": 0.0}
 # The gallery's file and zip routes: the hub and the browser copy outputs through them. A FileResponse
 # is still sending after the handler returns, and the hub asks for one file after another, so a send
 # keeps the instance busy for SEND_GRACE seconds after its handler ends.
-SENDS = ("/api/gallery/file", "/api/gallery/zip")
+SENDS = ("/api/gallery/file", "/api/gallery/zip", "/api/serene/turbo/zip")
 SEND_GRACE = 120
 # Programs that move files in or out: while one runs, someone is filling or emptying the disk.
 TRANSFERS = {"scp", "sftp-server", "rsync", "rclone", "wget", "curl", "aria2c", "hf", "huggingface-cli", "git-lfs"}
@@ -45,7 +45,7 @@ async def track_uploads(request, handler):
     pictures): from the moment the handler starts until it answers. Also notes gallery
     files going out (see SENDS)."""
     big = request.method in UPLOAD_METHODS and (request.content_length is None or request.content_length > 1 << 20)
-    send = request.method == "GET" and request.path in SENDS
+    send = request.method in ("GET", "POST") and request.path in SENDS  # the gallery's zip is a form POST
     if big:
         _uploads["open"] += 1
     if send:

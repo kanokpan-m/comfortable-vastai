@@ -53,18 +53,37 @@ https://raw.githubusercontent.com/kanokpan-m/comfortable-vastai/refs/heads/main/
   or character), and Edit by instruction with Qwen-Image 2.1 (up to 10 reference pictures) or
   MOSS-Image. The graph is built for you with the same node ids every run, so ComfyUI reloads and
   re-encodes nothing that didn't change; Fast uses the model's speed LoRA, Draft the tiny VAE, and
-  the sampler's preview shows while it works. "Instance speed" keeps models on the GPU between
+  each picture's own live preview shows while it works (a job's preview never shows on another job's
+  tile; for a batch, the Comfortable extension in ComfyUI sends every picture of it as one grid, so each
+  tile shows its own). "Instance speed" keeps models on the GPU between
   pictures. The prompt box completes Danbooru tags as you type (the a1111 tag-autocomplete list,
   fetched once onto the instance) and offers each added LoRA's own tags first (read from the LoRA
   file's training tags); those tags are marked in their LoRA's colour, and a LoRA's tags are left out
   of the prompt when the LoRA or its "Tags" switch is off. A line starting with `<name` begins a group
   (until a blank line or the next `<name`); groups are listed under the prompt, each with a switch,
   and a group that is off is left out. "What the model gets" shows the prompt actually sent.
+  **Quality tags** (on by default) put the model's own quality tags before the prompt (Illustrious /
+  NoobAI, Pony or Anima, picked from the model; none for the natural-language models) and the usual
+  negative when yours is empty. **Tag lists** offer preset Danbooru tags (framing, angle, expression,
+  pose, hair, eyes, body, outfits, places, light, styles, and NSFW lists for adult characters; no tag
+  for minors or real people); one click adds or removes a tag, and a list can become a random pool.
+  **Fix faces** runs Impact Pack's FaceDetailer after the picture (face, hand or other detectors, one
+  pass each; the "Face & hand detailer kit" in Suggested installs it). **Any number of pictures** per
+  press: more than "Pictures per job" (8 unless raised) become several jobs. **Variety across
+  pictures** makes each picture of a press different: random tags from pools, the extreme seed jumper
+  (seeds billions apart), a sweep of CFG, steps, a LoRA's strength and more, a random shape; `{a|b}`
+  picks anew for every picture. **From a picture** loads the settings a picture was made with: Serene
+  stamps every picture with its request (a `serene` text chunk), and ComfyUI, A1111, Forge and Civitai
+  pictures are read from their workflow or parameters; the model and LoRAs are matched to this
+  instance's files.
 - **Turbo (Serene).** Makes the current Serene picture again and again with new seeds for a set time
   (or number of pictures), as many an hour as the GPU gives at full quality: jobs always waiting so the
-  GPU never idles, the batch size measured on the GPU first (two timed jobs of 1, 2, 4 and 8), models
-  kept on the GPU, no previews; `{a|b|c}` in the prompt picks one at random for each batch. Pictures go
-  to `output/turbo/<run>/`, which the hub on the PC copies as they come. Afterwards it keeps the instance,
+  GPU never idles, the batch size measured on the GPU first (two timed jobs of 1, 2, 4 and 8, then 16
+  and 32 on GPUs with the memory for them, while bigger keeps paying), models kept on the GPU, no
+  previews; `{a|b|c}` in the prompt, Variety's tag pools and shapes pick anew for each batch. Pictures go
+  to `output/turbo/<run>/`, which the hub on the PC copies as they come; **Download now** gives this
+  device a zip of the run so far (or only the pictures since the last download), while it runs or after.
+  Afterwards it keeps the instance,
   or stops or destroys it once the hub has copied every picture of the run (the hub does the destroy,
   with the user's key); if the hub doesn't report within 30 minutes, the instance is only stopped.
   Measured on an RTX 4090 (Illustrious, 832×1216, 25 steps, a LoRA): about 1,400 pictures an hour.
@@ -200,9 +219,9 @@ the folder to `~/.claude/skills/comfortable/`).
 | `lib/sage.sh` | SageAttention install helpers: prebuilt wheel from this repo's releases, else source build. |
 | `lib/tune.py` | Benchmarks every attention backend on the GPU, checks accuracy, picks the fastest and the `--fast` features the GPU supports. Cached in `/workspace/.comfortable/tune.json`. |
 | `lib/update.sh` | Update in place: swaps `/opt/comfortable` for the latest `COMFORTABLE_REF` and restarts the dashboard. |
-| `comfyui_ext/` | The ComfyUI extension: proxies `/comfortable/*` to the dashboard and adds the Comfortable tab and workflow-load check. |
+| `comfyui_ext/` | The ComfyUI extension: proxies `/comfortable/*` to the dashboard and adds the Comfortable tab and workflow-load check; `batch_preview.py` previews every picture of a batch the dashboard queued (one grid, sent to the dashboard only). |
 | `dashboard/server.py` | Dashboard entry point (aiohttp, runs in ComfyUI's venv; binds 127.0.0.1:17890 behind the portal). |
-| `dashboard/comfortable/` | Backend: `store` (SQLite + incremental MongoDB sync, schema v3), `schema` (document shapes), `sources` (Civitai / Hugging Face), `downloads` (aria2 queue with resume + SHA-256 checks), `models`, `workflows`, `fixer` (model and node-pack resolution), `manager` (ComfyUI-Manager, legacy or built-in `/v2` API), `catalog` (suggestions and starter workflows), `create` (the Create screen: starter forms and runs), `serene` (the Serene screen: builds the ComfyUI graph from a form), `prompt_tags` (the prompt box's Danbooru tag list and LoRA training tags), `turbo` (Serene's nonstop mode), `trainer` (LoRA training datasets and runs), `kohya` (SDXL LoRA training with sd-scripts: dataset files, commands, run control), `bundles` (training bundles: upload, hashes, checks), `speedup` (instance speed settings), `library`, `health`, `bench`, `autostop`, `backup`, `updater`, `system`, `gallery`, `api` / `api_more` / `api_catalog` / `api_create` / `api_serene` (routes), `events` (SSE). |
+| `dashboard/comfortable/` | Backend: `store` (SQLite + incremental MongoDB sync, schema v3), `schema` (document shapes), `sources` (Civitai / Hugging Face), `downloads` (aria2 queue with resume + SHA-256 checks), `models`, `workflows`, `fixer` (model and node-pack resolution), `manager` (ComfyUI-Manager, legacy or built-in `/v2` API), `catalog` (suggestions and starter workflows), `create` (the Create screen: starter forms and runs), `serene` (the Serene screen: builds the ComfyUI graph from a form, plans a press's jobs and batch modifiers), `picture_settings` (Serene's Load settings: a picture's Serene stamp, ComfyUI graph or A1111 parameters), `prompt_tags` (the prompt box's Danbooru tag list, preset tag lists in `tag_presets.json`, and LoRA training tags), `turbo` (Serene's nonstop mode), `trainer` (LoRA training datasets and runs), `kohya` (SDXL LoRA training with sd-scripts: dataset files, commands, run control), `bundles` (training bundles: upload, hashes, checks), `speedup` (instance speed settings), `library`, `health`, `bench`, `autostop`, `backup`, `updater`, `system`, `gallery`, `api` / `api_more` / `api_catalog` / `api_create` / `api_serene` (routes), `events` (SSE). |
 | `catalog/` | The "Suggested by AI" catalog (`catalog.json`), starter workflow graphs (`workflows/`) and the recipes that build them from ComfyUI's official templates (`starters.json`). See [catalog/README.md](catalog/README.md). |
 | `docs/database.md` | The MongoDB / SQLite layout and how instances sync. |
 | `docs/training.md` | LoRA training: the sd-scripts install, run options, training bundles, run control and the routes. |

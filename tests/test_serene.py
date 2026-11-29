@@ -518,3 +518,444 @@ class TurboTests(unittest.TestCase):
         asyncio.run(go())
         self.assertEqual(stopped, [1])
         self.assertEqual(t._state["phase"], "done")
+
+    def test_each_job_picks_its_own_pool_tags(self):
+        pools = [{"tags": "red hair, blue hair, green hair", "pick": 1}]
+        s = self.turbo_with({"model": "m.safetensors", "prompt": "1girl", "modifiers": {"pools": pools, "seed_jump": True}}, max_pictures=12)
+        self.assertEqual(s["phase"], "done")
+        picked = self.prompts[1:]
+        self.assertTrue(picked and all(p in ("1girl, red hair", "1girl, blue hair", "1girl, green hair") for p in picked))
+        self.assertGreater(len(set(picked)), 1)
+
+    def turbo_with(self, req, **kw):
+        async def go():
+            await self.turbo.start(req, highvram=False, **kw)
+            await asyncio.wait_for(self.turbo._task, 60)
+            return self.turbo.status()
+        return asyncio.run(go())
+
+
+class DetailerTests(unittest.TestCase):
+    """The face detailer: Impact Pack's FaceDetailer after the decode, redrawing with the model and its LoRAs."""
+
+    def test_face_pass_after_the_decode_with_the_lora_model_and_plain_prompt(self):
+        g, used = serene.build({**SDXL, "prompt": "1girl", "loras": [{"name": "a.safetensors"}], "seed": 5,
+                                "controls": [{"image": "c.png", "model": "cn.safetensors"}],
+                                "detailers": [{"detector": "bbox/face_yolov8m.pt", "denoise": 0.35}]}, HAVE)
+        d = g["detail1"]
+        self.assertEqual(d["class_type"], "FaceDetailer")
+        self.assertEqual(d["inputs"]["image"], ["decode", 0])
+        self.assertEqual(g["save"]["inputs"]["images"], ["detail1", 0])
+        self.assertEqual(d["inputs"]["model"], ["lora1", 0])
+        self.assertEqual(d["inputs"]["clip"], ["lora1", 1])
+        self.assertEqual(d["inputs"]["positive"], ["pos", 0])  # not the ControlNet's conditioning
+        self.assertEqual(d["inputs"]["negative"], ["neg", 0])
+        self.assertEqual(d["inputs"]["vae"], ["model", 2])
+        self.assertEqual((d["inputs"]["denoise"], d["inputs"]["seed"], d["inputs"]["steps"]), (0.35, 5, 25))
+        self.assertEqual(g["detail1-detector"]["inputs"], {"model_name": "bbox/face_yolov8m.pt"})
+        self.assertNotIn("segm_detector_opt", d["inputs"])
+        self.assertEqual(used["detailers"], 1)
+        reachable(g)
+
+    def test_passes_chain_and_a_pass_prompt_is_added_to_the_prompt(self):
+        g, _ = serene.build({**SDXL, "prompt": "1girl, smile", "detailers": [
+            {"detector": "bbox/face_yolov8m.pt"}, {"detector": "segm/person_yolov8m-seg.pt", "prompt": "detailed hands", "steps": 12}]}, HAVE)
+        self.assertEqual(g["detail2"]["inputs"]["image"], ["detail1", 0])
+        self.assertEqual(g["detail2-pos"]["inputs"]["text"], "1girl, smile, detailed hands")
+        self.assertEqual(g["detail2"]["inputs"]["segm_detector_opt"], ["detail2-detector", 1])
+        self.assertEqual(g["detail2"]["inputs"]["steps"], 12)
+        reachable(g)
+
+    def test_inpaint_keeps_the_outside_and_unet_families_get_their_own_conditioning(self):
+        g, _ = serene.build({**SDXL, "image": "in.png", "mask": "m.png", "detailers": [{}]}, HAVE)
+        self.assertEqual(g["paste"]["inputs"]["source"], ["detail1", 0])
+        g, _ = serene.build({"model": "z_image_turbo_bf16.safetensors", "prompt": "x", "detailers": [{}]}, HAVE)
+        self.assertEqual(g["detail1"]["inputs"]["negative"], ["neg", 0])  # Z-Image's zeroed negative
+        self.assertEqual(g["detail1"]["inputs"]["model"], ["shift", 0])
+        self.assertEqual(g["detail1"]["inputs"]["vae"], ["vae", 0])
+        reachable(g)
+
+    def test_not_for_drafts_ideas_edits_or_fixed_step_models(self):
+        have = {**HAVE, "vae_approx": {"taesdxl_encoder.safetensors", "taesdxl_decoder.safetensors"}}
+        g, _ = serene.build({**SDXL, "draft": True, "detailers": [{}]}, have)
+        self.assertNotIn("detail1", g)
+        g, _ = serene.build({**SDXL, "quick": True, "detailers": [{}]}, HAVE)
+        self.assertNotIn("detail1", g)
+        g, _ = serene.build({**SDXL, "detailers": [{"on": False}]}, HAVE)
+        self.assertNotIn("detail1", g)
+        with self.assertRaises(ValueError):
+            serene.build({"model": QWEN, "prompt": "x", "detailers": [{}]}, HAVE)
+        with self.assertRaises(ValueError):
+            serene.build({**SDXL, "detailers": [{"detector": "../../etc/passwd"}]}, HAVE)
+
+
+class PlanTests(unittest.TestCase):
+    """One press: any number of pictures, in batches, or one job each when the batch modifiers vary them."""
+
+    def test_any_count_in_batches_of_eight(self):
+        jobs = serene.plan({**SDXL, "count": 20, "seed": 100})
+        self.assertEqual([n for _, n, _ in jobs], [8, 8, 4])
+        self.assertEqual([r["seed"] for r, _, _ in jobs], [100, 101, 102])
+        self.assertEqual([r["count"] for r, _, _ in jobs], [8, 8, 4])
+        self.assertEqual([n for _, n, _ in serene.plan({**SDXL, "count": 20, "batch": 16})], [16, 4])
+        self.assertEqual(len(serene.plan({**SDXL, "count": 10 ** 9})), serene.MAX_COUNT // serene.BATCH)
+        g, _ = serene.build({**SDXL, "count": 40}, HAVE)  # one job may hold more than eight
+        self.assertEqual(g["latent"]["inputs"]["batch_size"], 40)
+
+    def test_seed_jumper_spreads_seeds_far_apart_the_same_way_for_the_same_seed(self):
+        req = {**SDXL, "count": 6, "seed": 7, "modifiers": {"seed_jump": True}}
+        seeds = [r["seed"] for r, _, _ in serene.plan(req)]
+        self.assertEqual(len(seeds), 6)
+        self.assertEqual(seeds[0], 7)
+        self.assertTrue(all(abs(b - a) >= 10 ** 9 for a, b in zip(seeds, seeds[1:])))
+        self.assertTrue(all(0 <= s < serene.SEED_RANGE for s in seeds))
+        self.assertEqual(seeds, [r["seed"] for r, _, _ in serene.plan(req)])
+
+    def test_tag_pools_pick_for_each_picture(self):
+        pools = [{"tags": "red hair, blue hair, green hair", "pick": 1}, {"tags": ["beach", "forest", "city", "night"], "pick": 1, "pick_max": 2},
+                 {"tags": "", "pick": 3}, {"tags": "x, y", "on": False}]
+        jobs = serene.plan({**SDXL, "prompt": "1girl, solo,", "count": 30, "seed": 1, "source": {"prompt": "typed"}, "modifiers": {"pools": pools}})
+        self.assertEqual(len(jobs), 30)
+        seen = set()
+        for r, n, what in jobs:
+            self.assertEqual(n, 1)
+            self.assertTrue(r["prompt"].startswith("1girl, solo, "))
+            tags = r["prompt"].split(", ")[2:]
+            self.assertEqual(tags, what["tags"])
+            self.assertEqual(len([t for t in tags if t.endswith("hair")]), 1)
+            self.assertIn(len(tags) - 1, (1, 2))
+            self.assertNotIn("x", tags)
+            self.assertTrue(what["varied"])
+            self.assertNotIn("source", serene.stamp(r, {"seed": 1, "family": "sdxl"}, what))  # the typed prompt isn't this one
+            seen.add(tags[0])
+        self.assertEqual(seen, {"red hair", "blue hair", "green hair"})
+
+    def test_sweep_shapes_and_choices(self):
+        jobs = serene.plan({**SDXL, "count": 5, "modifiers": {"sweep": {"param": "cfg", "from": 4, "to": 8}}})
+        self.assertEqual([r["cfg"] for r, _, _ in jobs], [4, 5, 6, 7, 8])
+        jobs = serene.plan({**SDXL, "count": 3, "loras": [{"name": "a", "strength": 1}], "modifiers": {"sweep": {"param": "lora:0", "from": 0, "to": 1}}})
+        self.assertEqual([r["loras"][0]["strength"] for r, _, _ in jobs], [0, 0.5, 1])
+        jobs = serene.plan({**SDXL, "count": 3, "modifiers": {"sweep": {"param": "steps", "from": 10, "to": 31}}})
+        self.assertEqual([r["steps"] for r, _, _ in jobs], [10, 20, 31])
+        with self.assertRaises(ValueError):
+            serene.plan({**SDXL, "count": 3, "modifiers": {"sweep": {"param": "model", "from": 0, "to": 1}}})
+        jobs = serene.plan({**SDXL, "count": 12, "modifiers": {"shapes": [[832, 1216], [1216, 832]]}})
+        self.assertEqual({(r["width"], r["height"]) for r, _, _ in jobs}, {(832, 1216), (1216, 832)})
+        jobs = serene.plan({**SDXL, "prompt": "{red|blue} dress", "count": 20})
+        self.assertEqual(len(jobs), 20)
+        self.assertEqual({r["prompt"] for r, _, _ in jobs}, {"red dress", "blue dress"})
+        self.assertEqual(len(serene.plan({**SDXL, "runs": 6, "count": 1})), 6)  # Ideate: one job a draft
+
+    def test_run_queues_each_job_and_stamps_its_pictures(self):
+        from unittest import mock
+        posted = []
+
+        async def comfy(method, path, **kw):
+            if path == "/prompt":
+                posted.append(kw["json"])
+                return 200, {"prompt_id": f"p{len(posted)}"}
+            return 200, {"queue_pending": [], "queue_running": []}
+
+        with mock.patch.object(serene.create, "comfy", comfy), mock.patch.object(serene.create, "object_info", mock.AsyncMock(return_value={})), \
+                mock.patch.object(serene, "_installed", lambda: HAVE):
+            r = asyncio.run(serene.run({**SDXL, "prompt": "a fox", "count": 12, "seed": 9, "source": {"prompt": "<g a fox"}, "replace": True}))
+        self.assertEqual(r["prompt_ids"], ["p1", "p2"])
+        self.assertEqual([j["count"] for j in r["jobs"]], [8, 4])
+        self.assertEqual(r["seeds"], [9, 10])
+        stamp = posted[1]["extra_data"]["extra_pnginfo"]["serene"]
+        self.assertEqual((stamp["seed"], stamp["prompt"], stamp["family"], stamp["model"]), (10, "a fox", "sdxl", "wai.safetensors"))
+        self.assertEqual(stamp["source"], {"prompt": "<g a fox"})
+        self.assertEqual(stamp["used"]["steps"], 25)
+        self.assertNotIn("replace", stamp)
+        self.assertEqual(posted[1]["prompt"]["latent"]["inputs"]["batch_size"], 4)
+        self.assertEqual(r["jobs"][1]["request"]["count"], 4)
+
+    def test_a_big_press_answers_at_once_and_feeds_the_rest_in_order(self):
+        from unittest import mock
+        posted = []
+
+        async def comfy(method, path, **kw):
+            if path == "/prompt":
+                posted.append(kw["json"])
+                return 200, {"prompt_id": kw["json"].get("prompt_id") or f"p{len(posted)}"}
+            return 200, {"queue_pending": [], "queue_running": []}
+
+        async def go():
+            r = await serene.run({**SDXL, "prompt": "x", "count": 6, "seed": 3, "modifiers": {"seed_jump": True}})
+            self.assertEqual(len(posted), 2)  # INLINE: queued before it answered
+            ids = r["prompt_ids"]
+            self.assertEqual(len(ids), 6)
+            self.assertEqual(serene.feeding(ids), ids[2:])
+            self.assertEqual(serene.unfeed([ids[3]]), {ids[3]})  # cancelled before it was fed
+            await asyncio.wait_for(serene._feed["task"], 10)
+            return ids
+        with mock.patch.object(serene.create, "comfy", comfy), mock.patch.object(serene.create, "object_info", mock.AsyncMock(return_value={})), \
+                mock.patch.object(serene, "_installed", lambda: HAVE), mock.patch.object(serene, "INLINE", 2):
+            ids = asyncio.run(go())
+        self.assertEqual([p.get("prompt_id") for p in posted], [None, None, ids[2], ids[4], ids[5]])
+        self.assertEqual(serene.feeding(ids), [])
+        seeds = [p["extra_data"]["extra_pnginfo"]["serene"]["seed"] for p in posted]
+        self.assertEqual(len(set(seeds)), 5)
+
+
+class PictureSettingsTests(unittest.TestCase):
+    """Load settings: from Serene's stamp, a ComfyUI graph, or A1111 parameters, matched to installed files."""
+
+    HAVE = {**HAVE, "checkpoints": {"Illustrious/WAI-Nsfw-Illustrious-17.safetensors"},
+            "loras": {"style/veera.safetensors", "speed/dmd2_sdxl_4step_lora.safetensors"}}
+
+    @staticmethod
+    def png(**chunks):
+        from PIL import Image
+        from PIL.PngImagePlugin import PngInfo
+        info = PngInfo()
+        for k, v in chunks.items():
+            info.add_text(k, v)
+        buf = io.BytesIO()
+        Image.new("RGB", (32, 48)).save(buf, "PNG", pnginfo=info)
+        return buf.getvalue()
+
+    def read(self, data):
+        from comfortable import picture_settings
+        return picture_settings.read(data, "x.png", self.HAVE, [])
+
+    def test_serene_stamp_gives_the_request_back(self):
+        import json
+        stamp = {"model": "WAI-Nsfw-Illustrious-17.safetensors", "prompt": "1girl", "negative": "bad", "seed": 42, "steps": 30,
+                 "loras": [{"name": "veera.safetensors", "strength": 0.7}], "source": {"prompt": "<a 1girl"}, "used": {"cfg": 6}, "v": 1}
+        r = self.read(self.png(serene=json.dumps(stamp), prompt="{}"))
+        s = r["settings"]
+        self.assertEqual(r["source"], "serene")
+        self.assertEqual(s["model"], "Illustrious/WAI-Nsfw-Illustrious-17.safetensors")  # found in its sub-folder
+        self.assertEqual(s["folder"], "checkpoints")
+        self.assertEqual(s["loras"], [{"name": "style/veera.safetensors", "strength": 0.7}])
+        self.assertEqual((s["seed"], s["steps"], s["source"]), (42, 30, {"prompt": "<a 1girl"}))
+        self.assertEqual(r["notes"], [])
+        self.assertEqual(r["size"], "32x48")
+
+    def test_comfyui_graph_followed_back_from_the_sampler(self):
+        import json
+        g, _ = serene.build({"model": "WAI-Nsfw-Illustrious-17.safetensors", "folder": "checkpoints", "prompt": "1girl, beach", "negative": "bad",
+                             "fast": True, "loras": [{"name": "style/veera.safetensors", "strength": 0.6}, {"name": "gone.safetensors"}],
+                             "seed": 77, "width": 832, "height": 1216, "detailers": [{"denoise": 0.3}]}, self.HAVE)
+        r = self.read(self.png(prompt=json.dumps(g)))
+        s = r["settings"]
+        self.assertEqual(r["source"], "comfyui")
+        self.assertEqual((s["prompt"], s["negative"], s["seed"], s["width"], s["height"]), ("1girl, beach", "bad", 77, 832, 1216))
+        self.assertEqual((s["steps"], s["cfg"], s["sampler"]), (8, 1.5, "euler"))
+        self.assertTrue(s["fast"])  # the speed LoRA is Fast again, not a LoRA
+        self.assertEqual([l["name"] for l in s["loras"]], ["style/veera.safetensors"])
+        self.assertEqual(s["detailers"], [{"detector": "bbox/face_yolov8m.pt", "denoise": 0.3}])
+        self.assertTrue(any("gone" in n for n in r["notes"]))
+
+    def test_a1111_parameters_in_a_png_and_a_jpeg(self):
+        text = ("masterpiece, 1girl, <lora:veera:0.8> smile, <lora:missing_one>\n"
+                "Negative prompt: worst quality, bad hands\n"
+                'Steps: 28, Sampler: DPM++ 2M, Schedule type: Karras, CFG scale: 6.5, Seed: 123456, Size: 832x1216, '
+                'Model hash: abc123, Model: WAI-Nsfw-Illustrious-17, Lora hashes: "veera: 0123456789ab", Version: f2.0.1')
+        r = self.read(self.png(parameters=text))
+        s = r["settings"]
+        self.assertEqual(r["source"], "a1111")
+        self.assertEqual(s["prompt"], "masterpiece, 1girl, smile")
+        self.assertEqual(s["negative"], "worst quality, bad hands")
+        self.assertEqual((s["steps"], s["cfg"], s["seed"], s["width"], s["height"]), (28, 6.5, 123456, 832, 1216))
+        self.assertEqual((s["sampler"], s["scheduler"]), ("dpmpp_2m", "karras"))
+        self.assertEqual(s["model"], "Illustrious/WAI-Nsfw-Illustrious-17.safetensors")
+        self.assertEqual(s["loras"], [{"name": "style/veera.safetensors", "strength": 0.8}])
+        self.assertEqual(len(r["notes"]), 1)
+        from PIL import Image
+        im = Image.new("RGB", (16, 16))
+        exif = im.getexif()
+        exif.get_ifd(0x8769)[0x9286] = b"UNICODE\x00" + "1girl, <lora:veera:1>\nSteps: 20, Sampler: Euler a, CFG scale: 7, Seed: 5".encode("utf-16-be")
+        buf = io.BytesIO()
+        im.save(buf, "JPEG", exif=exif)
+        s = self.read(buf.getvalue())["settings"]
+        self.assertEqual((s["prompt"], s["sampler"], s["seed"]), ("1girl", "euler_ancestral", 5))
+        r = self.read(self.png(parameters="x\nSteps: 20, Sampler: Euler, CFG scale: 7, Model: someOtherModel_v2"))
+        self.assertNotIn("model", r["settings"])
+        self.assertTrue(any("someOtherModel_v2" in n for n in r["notes"]))
+        from comfortable import picture_settings
+        self.assertEqual(picture_settings.from_a1111("x\nSteps: 20, Sampler: DPM++ 2M Karras, CFG scale: 7")["scheduler"], "karras")
+
+    def test_a_picture_without_settings(self):
+        with self.assertRaises(ValueError):
+            self.read(self.png())
+        with self.assertRaises(ValueError):
+            self.read(b"not a picture")
+
+
+class PresetTests(unittest.TestCase):
+    def test_presets_are_danbooru_lists_without_minors_or_real_people(self):
+        import json
+        from comfortable import prompt_tags
+        lists = prompt_tags.presets()
+        self.assertGreaterEqual(len(lists), 20)
+        self.assertTrue(any(l["nsfw"] for l in lists))
+        ids = [l["id"] for l in lists]
+        self.assertEqual(len(ids), len(set(ids)))
+        raw = json.loads(prompt_tags.PRESETS_FILE.read_text(encoding="utf-8"))["lists"]
+        self.assertEqual(len(lists), len(raw))  # none was dropped for a forbidden tag
+        for l in lists:
+            for t in l["tags"]:
+                self.assertNotRegex(t.replace("_", " "), prompt_tags.NOT_IN_PRESETS)
+                self.assertNotIn(" ", t)  # Danbooru names: underscores
+        for bad in ("loli", "shota", "flat_chest", "school_uniform", "aged_down", "petite", "child", "serafuku", "real_life"):
+            self.assertRegex(bad.replace("_", " "), prompt_tags.NOT_IN_PRESETS)
+
+    def test_a_list_with_a_forbidden_tag_is_not_served(self):
+        import json
+        from unittest import mock
+        from comfortable import prompt_tags
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "p.json"
+            p.write_text(json.dumps({"lists": [{"id": "a", "label": "A", "tags": ["smile"]},
+                                               {"id": "b", "label": "B", "nsfw": True, "tags": ["nude", "aged_down"]}]}), encoding="utf-8")
+            with mock.patch.object(prompt_tags, "PRESETS_FILE", p), mock.patch.dict(prompt_tags._presets, {}, clear=True):
+                self.assertEqual([l["id"] for l in prompt_tags.presets()], ["a"])
+
+    def test_quality_tags_by_model(self):
+        q = serene.quality_of
+        self.assertEqual(q("WAI-Nsfw-Illustrious-17.safetensors", "sdxl"), "illustrious")
+        self.assertEqual(q("cyberrealisticPony_v8.safetensors", "sdxl"), "pony")
+        self.assertEqual(q("hassaku.safetensors", "sdxl", "NoobAI"), "illustrious")
+        self.assertEqual(q("juggernautXL.safetensors", "sdxl", "SDXL 1.0"), "")
+        self.assertEqual(q("anima-base.safetensors", "anima"), "anima")
+        self.assertEqual(q("z_image_turbo.safetensors", "zimage"), "")
+        o = serene.options({}, [])
+        self.assertIn("illustrious", o["quality"])
+        self.assertTrue(o["presets"])
+        self.assertIsNone(o["detail"]["nodes"])  # ComfyUI not answering: not known
+
+
+class PreviewTests(unittest.TestCase):
+    """Previews know their job: a new job never shows the last one's picture; a batch comes as one grid."""
+
+    def setUp(self):
+        from comfortable import system
+        self.system = system
+        system.preview.update(at=0.0, type="", data=b"", prompt_id=None, node=None, grid=None)
+
+    def test_plain_preview_is_of_the_job_whose_progress_came_before(self):
+        s = self.system
+        s._comfy_state.update(running="job-2", progress={"value": 3, "max": 20, "node": "sample"})
+        s._keep_preview((1).to_bytes(4, "big") + (1).to_bytes(4, "big") + b"\xff\xd8jpeg")
+        p = s.preview
+        self.assertEqual((p["prompt_id"], p["node"], p["type"], p["data"]), ("job-2", "sample", "image/jpeg", b"\xff\xd8jpeg"))
+        self.assertIsNone(p["grid"])
+
+    def test_preview_with_metadata_and_a_batch_grid(self):
+        import json
+        s = self.system
+        s._comfy_state.update(running="other", progress=None)
+        meta = json.dumps({"prompt_id": "job-3", "node_id": "sample", "image_type": "image/jpeg",
+                           "comfortable_grid": {"count": 5, "cols": 3, "rows": 2}}).encode()
+        s._keep_preview((4).to_bytes(4, "big") + len(meta).to_bytes(4, "big") + meta + b"pic")
+        self.assertEqual((s.preview["prompt_id"], s.preview["grid"], s.preview["data"]), ("job-3", {"count": 5, "cols": 3, "rows": 2}, b"pic"))
+        bad = json.dumps({"prompt_id": "j", "comfortable_grid": {"count": 9, "cols": 2, "rows": 2}}).encode()
+        s._keep_preview((4).to_bytes(4, "big") + len(bad).to_bytes(4, "big") + bad + b"pic")
+        self.assertIsNone(s.preview["grid"])  # 9 pictures don't fit 2 x 2
+        s._keep_preview((3).to_bytes(4, "big") + b"text frames are not previews")
+        self.assertEqual(s.preview["prompt_id"], "j")
+
+    def test_the_newest_of_a_burst_is_sent_after_the_interval(self):
+        from comfortable.events import EventBus
+
+        async def go():
+            bus = EventBus()
+            q = asyncio.Queue()
+            bus._subscribers.add(q)
+            for i in range(5):
+                bus.publish("preview", {"i": i}, throttle_key="p", min_interval=0.05)
+            got = [q.get_nowait()]
+            await asyncio.sleep(0.12)
+            while not q.empty():
+                got.append(q.get_nowait())
+            return got
+        got = asyncio.run(go())
+        self.assertEqual(len(got), 2)
+        self.assertIn('"i": 0', got[0])
+        self.assertIn('"i": 4', got[1])  # the last one arrives; the ones between are dropped
+
+
+class BatchPreviewTests(unittest.TestCase):
+    """comfyui_ext/batch_preview.py with a stand-in ComfyUI: every picture of a batch in one grid."""
+
+    def test_grid_of_every_picture_for_the_dashboards_jobs_only(self):
+        import importlib.util
+        import types
+        from unittest import mock
+        from PIL import Image
+        sent = []
+        server = types.SimpleNamespace(client_id="comfortable-monitor", last_prompt_id="job-1", last_node_id="sample",
+                                       send_image_with_metadata=True, send_sync=lambda *a: sent.append(a))
+        fake_server = types.ModuleType("server")
+        fake_server.PromptServer = types.SimpleNamespace(instance=server)
+
+        class LatentPreviewer:
+            def decode_latent_to_preview(self, x0):
+                return Image.new("RGB", (20, 30), (x0.i * 40, 0, 0))
+
+            def decode_latent_to_preview_image(self, fmt, x0):
+                return ("JPEG", self.decode_latent_to_preview(x0), 512)
+        fake_lp = types.ModuleType("latent_preview")
+        fake_lp.LatentPreviewer, fake_lp.MAX_PREVIEW_RESOLUTION = LatentPreviewer, 512
+
+        class X0:  # the four-dimensional latent of a batch of n
+            def __init__(self, n, i=0):
+                self.i, self.ndim, self.shape = i, 4, (n, 4, 8, 8)
+
+            def __getitem__(self, s):
+                return X0(1, s.start)
+        path = Path(__file__).resolve().parent.parent / "comfyui_ext" / "batch_preview.py"
+        spec = importlib.util.spec_from_file_location("comfortable_batch_preview", path)
+        bp = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(bp)
+        with mock.patch.dict(sys.modules, {"server": fake_server, "latent_preview": fake_lp}):
+            self.assertTrue(bp.install())
+            self.assertTrue(bp.install())  # wraps once only
+            p = LatentPreviewer()
+            self.assertIsNone(p.decode_latent_to_preview_image("JPEG", X0(5)))
+            self.assertEqual(len(sent), 1)
+            event, ((kind, grid, size), meta), sid = sent[0]
+            self.assertEqual((event, kind, size, sid), (4, "JPEG", None, "comfortable-monitor"))
+            self.assertEqual(meta["comfortable_grid"], {"count": 5, "cols": 3, "rows": 2})
+            self.assertEqual((meta["prompt_id"], meta["node_id"]), ("job-1", "sample"))
+            self.assertEqual(grid.size, (60, 60))
+            self.assertEqual(grid.getpixel((45, 5))[0], 80)  # the third picture, top right
+            self.assertIsNone(p.decode_latent_to_preview_image("JPEG", X0(5)))  # too soon after: skipped, not sent
+            self.assertEqual(len(sent), 1)
+            self.assertEqual(p.decode_latent_to_preview_image("JPEG", X0(1))[0], "JPEG")  # one picture: ComfyUI's own
+            server.client_id = "a-browser-tab"
+            self.assertEqual(p.decode_latent_to_preview_image("JPEG", X0(4))[0], "JPEG")  # ComfyUI's own tab: left alone
+        self.assertEqual(bp.layout(8), (3, 3))
+        self.assertEqual(bp.layout(2), (2, 1))
+
+
+class TurboDownloadTests(unittest.TestCase):
+    def test_files_of_a_run_oldest_first_and_since(self):
+        import time as _t
+        from comfortable import config, turbo
+        root = config.OUTPUT_DIR / "turbo" / "20261129-120000"
+        root.mkdir(parents=True, exist_ok=True)
+        for i, name in enumerate(("img_00001_.png", "img_00002_.png", "img_00003_.png")):
+            (root / name).write_bytes(b"x")
+            os.utime(root / name, (1000 + i, 1000 + i))
+        self.assertEqual(turbo.files("20261129-120000"), [f"turbo/20261129-120000/img_0000{i}_.png" for i in (1, 2, 3)])
+        self.assertEqual(turbo.files("20261129-120000", since=1000.5),
+                         ["turbo/20261129-120000/img_00002_.png", "turbo/20261129-120000/img_00003_.png"])
+        self.assertEqual(turbo.files("20261129-130000"), [])
+        with self.assertRaises(ValueError):
+            turbo.files("../../etc")
+        self.assertLess(abs(turbo.status()["now"] - _t.time()), 5)
+
+    def test_bulk_cancel_looks_at_the_queue_once(self):
+        from unittest import mock
+        from comfortable import create
+        calls = []
+
+        async def comfy(method, path, **kw):
+            calls.append((method, path, kw.get("json")))
+            return 200, {"queue_running": [[0, "a"]], "queue_pending": [[1, "b"], [2, "c"]]}
+        with mock.patch.object(create, "comfy", comfy):
+            asyncio.run(create.cancel(["a", "b", "c"]))
+        self.assertEqual(calls, [("GET", "/queue", None), ("POST", "/interrupt", {"prompt_id": "a"}), ("POST", "/queue", {"delete": ["b", "c"]})])

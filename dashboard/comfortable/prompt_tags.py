@@ -2,13 +2,17 @@
 
 * The Danbooru tag list for autocomplete: the a1111 tag-autocomplete project's danbooru.csv (tag, category,
   post count, aliases; about 140,000 rows, 3.5 MB), fetched once into the data folder and served as it is.
+* Preset tag lists (tag_presets.json): framing, poses, hair, outfits, places, lighting, styles and NSFW lists,
+  every tag a Danbooru one; one click adds a tag, and a list can be a random-tag pool for a batch.
 * The tags a LoRA was trained with, read from its safetensors header (kohya's ss_tag_frequency): the prompt
   box highlights them and can leave them out of the prompt. Captions written as `FIXED ||| REST` reach the
   header with the ||| inside a tag, so tags are split there too.
 """
 import asyncio
 import json
+import re
 import struct
+from pathlib import Path
 
 import aiohttp
 
@@ -16,8 +20,33 @@ from . import config
 
 DANBOORU_URL = "https://raw.githubusercontent.com/DominikDoom/a1111-sd-webui-tagcomplete/main/tags/danbooru.csv"
 TAGS_FILE = config.DATA_DIR / "danbooru_tags.csv"
+PRESETS_FILE = Path(__file__).with_name("tag_presets.json")
 MAX_HEADER = 64 << 20  # a safetensors header past this is not one
 _lock = asyncio.Lock()
+_presets = {}
+
+# Never in a preset list: tags that make a character a child or child-like, school settings (they place a
+# character at school age), and real people. A list holding one is not served at all.
+NOT_IN_PRESETS = re.compile(
+    r"\b(loli|lolicon|shota|shotacon|child|children|kid|kids|toddler|baby|infant|young|younger|teen|teenage|teenager|"
+    r"underage|minor|aged[ _]down|petite|flat[ _]chest|small[ _]breasts|school|schoolgirl|schoolboy|serafuku|gakuran|"
+    r"randoseru|kindergarten|elementary|middle[ _]school|high[ _]school|student|gym[ _]uniform|buruma|"
+    r"real[ _]life|photo[ _]\(medium\)|celebrity|cosplay[ _]photo)\b", re.I)
+
+
+def presets():
+    """Serene's preset tag lists (tag_presets.json): [{id, label, group, nsfw, tags}], tags as Danbooru names."""
+    mtime = PRESETS_FILE.stat().st_mtime
+    if _presets.get("mtime") != mtime:
+        lists = []
+        for item in json.loads(PRESETS_FILE.read_text(encoding="utf-8"))["lists"]:
+            tags = [str(t) for t in item.get("tags") or [] if str(t).strip()]
+            if not tags or any(NOT_IN_PRESETS.search(t.replace("_", " ")) for t in tags):
+                continue
+            lists.append({"id": item["id"], "label": item["label"], "group": item.get("group") or "", "nsfw": bool(item.get("nsfw")),
+                          "danbooru": item.get("danbooru", True), "tags": tags})
+        _presets.update(mtime=mtime, lists=lists)
+    return _presets["lists"]
 
 
 def _have_list():

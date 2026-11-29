@@ -6,6 +6,8 @@ workflow you open for missing models, node packs and misplaced files.
 The dashboard runs as its own service on 127.0.0.1:17890. This extension
 serves it through ComfyUI's own server under /comfortable/, so it is on the same
 address as ComfyUI (no second login) and the two can talk to each other.
+
+For jobs the dashboard queues, a batch's preview shows every picture of it (batch_preview.py).
 """
 import os
 
@@ -13,7 +15,10 @@ import aiohttp
 from aiohttp import web
 from server import PromptServer
 
+from . import batch_preview
+
 WEB_DIRECTORY = "./web"
+batch_preview.install()
 NODE_CLASS_MAPPINGS = {}
 NODE_DISPLAY_NAME_MAPPINGS = {}
 

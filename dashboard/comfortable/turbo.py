@@ -27,7 +27,8 @@ from . import autostop, config, create, serene, speedup, system
 from .util import log
 
 DEPTH = 2                 # jobs queued behind the running one
-TUNE = (1, 2, 4, 8)       # batch sizes tried, smallest first
+TUNE = (1, 2, 4, 8, 16, 32)  # batch sizes tried, smallest first, while bigger keeps paying
+TUNE_VRAM = {8: 20, 16: 40, 32: 80}  # GB of GPU memory a batch this big needs before it's tried
 WAIT_DOWNLOAD = 30 * 60   # a finished run waits this long for the hub, then only stops
 WAIT_DESTROY = 10 * 60    # after the hub's word, how long it has to destroy before the instance stops itself
 HUB_FRESH = 90            # a hub that called in this recently is watching
@@ -56,15 +57,33 @@ def status():
             s["steady_per_hour"] = round(3600 / s["sec_per_picture"])
     s["inflight"] = len(_state.get("inflight") or {})
     s["hub"] = {"watching": now - _hub["seen"] < HUB_FRESH, "seen": _hub["seen"] or None, "dir": _hub["dir"], "copied": _hub["copied"]}
+    s["now"] = now  # the instance's clock, for Download now's "only the new ones" (files(since=...))
     return s
 
 
-_CHOICE = re.compile(r"(?<!\\)\{([^{}]*\|[^{}]*)\}")
+RUN_NAME = re.compile(r"^\d{8}-\d{6}$")
 
 
-def vary(text, rng=random):
-    """{a|b|c} -> one of them, picked anew for every job (brackets with no | are left alone)."""
-    return _CHOICE.sub(lambda m: rng.choice(m.group(1).split("|")).strip(), str(text or ""))
+def files(run, since=0.0):
+    """The pictures of turbo run `run` on disk, oldest first, as paths in ComfyUI's output folder; with `since`
+    (the instance's time), only those written after it. Download now zips these."""
+    if not RUN_NAME.match(str(run or "")):
+        raise ValueError("Not a turbo run")
+    root = config.OUTPUT_DIR / "turbo" / run
+    if not root.is_dir():
+        return []
+    out = []
+    for p in root.rglob("*"):
+        try:
+            st = p.stat()
+        except OSError:
+            continue
+        if p.is_file() and not p.name.startswith(".") and st.st_mtime > float(since or 0):
+            out.append((st.st_mtime, p.name, p.relative_to(config.OUTPUT_DIR).as_posix()))
+    return [rel for _, _, rel in sorted(out)]
+
+
+vary = serene.vary  # {a|b|c} -> one of them, picked anew for every job
 
 
 def _note(**kw):
@@ -137,13 +156,16 @@ def downloaded(body):
 # ---- the run ---------------------------------------------------------------------------------------------------
 async def _submit(batch):
     st = _state
-    req = {**st["req"], "count": batch, "seed": random.randint(0, 2 ** 50),
-           "prompt": vary(st["req"].get("prompt")), "negative": vary(st["req"].get("negative"))}
-    graph, _ = serene.build(req)
+    # each job picks its own {a|b} choices, pool tags and shape (a batch shares them); a sweep has no end here
+    mods = {k: v for k, v in (st["req"].get("modifiers") or {}).items() if k in ("pools", "shapes")}
+    req, what = serene.vary_one(st["req"], random, mods)
+    req = {**req, "count": batch, "seed": random.randint(0, 2 ** 50)}
+    graph, used = serene.build(req)
     graph["save"]["inputs"]["filename_prefix"] = f"{st['prefix']}/img"
     code, body = await create.comfy("POST", "/prompt", json={
         "prompt": graph, "client_id": create.CLIENT_ID,
-        "extra_data": {"preview_method": "none", "comfortable": {"workflow": "turbo", "run": st["run"]}}})
+        "extra_data": {"preview_method": "none", "extra_pnginfo": {"serene": serene.stamp(req, used, what)},
+                       "comfortable": {"workflow": "turbo", "run": st["run"]}}})
     if code != 200 or not (body or {}).get("prompt_id"):
         raise ValueError(create._comfy_error(body))
     st["inflight"][body["prompt_id"]] = {"batch": batch, "at": time.time()}
@@ -232,7 +254,9 @@ async def _tune():
     for b in TUNE:
         if st["stop"] or time.time() > st["ends_at"]:
             break
-        if b == 8 and (vram_gb < 20 or pixels > 1.3e6):
+        # 8 at up to 1.3 megapixels on 20 GB; past 8, as much more memory as the batch is bigger (an
+        # out-of-memory job also ends the timing: the GPU's limit found)
+        if b in TUNE_VRAM and (vram_gb < TUNE_VRAM[b] or pixels > 1.3e6 * 8 / b * (vram_gb / TUNE_VRAM[b] if b > 8 else 1)):
             break
         if st["max_pictures"] and st["made"] + 2 * b > st["max_pictures"]:
             break  # the timing batches would go past the picture limit

@@ -4,7 +4,7 @@ import asyncio
 
 from aiohttp import web
 
-from . import bundles, create, prompt_tags, serene, speedup, system, trainer, turbo
+from . import bundles, create, gallery, picture_settings, prompt_tags, serene, speedup, system, trainer, turbo
 from .api import _body, file_response, ok
 
 routes = web.RouteTableDef()
@@ -43,10 +43,16 @@ async def serene_graph(request):
 
 @routes.get("/api/serene/preview")
 async def serene_preview(request):
+    """The sampler's latest preview: ?prompt_id= answers 404 unless it is of that job. Headers say whose it is
+    (X-Preview-Prompt, X-Preview-Node) and, for a batch laid out as one grid, X-Preview-Grid: count,cols,rows."""
     p = system.preview
-    if not p["data"]:
+    want = request.query.get("prompt_id")
+    if not p["data"] or (want and p["prompt_id"] != want):
         raise web.HTTPNotFound()
-    return web.Response(body=p["data"], content_type=p["type"], headers={"Cache-Control": "no-store"})
+    headers = {"Cache-Control": "no-store", "X-Preview-Prompt": p["prompt_id"] or "", "X-Preview-Node": p["node"] or ""}
+    if p["grid"]:
+        headers["X-Preview-Grid"] = f"{p['grid']['count']},{p['grid']['cols']},{p['grid']['rows']}"
+    return web.Response(body=p["data"], content_type=p["type"], headers=headers)
 
 
 @routes.get("/api/serene/tags")
@@ -81,6 +87,45 @@ async def serene_turbo_start(request):
 @routes.post("/api/serene/turbo/stop")
 async def serene_turbo_stop(request):
     return ok(await turbo.stop())
+
+
+@routes.get("/api/serene/turbo/zip")
+async def serene_turbo_zip(request):
+    """Download now: every picture of turbo run ?run= made so far, as one zip streamed to the browser; with
+    ?since=<the instance's time from the turbo status>, only those made after it."""
+    q = request.query
+    paths = await asyncio.to_thread(turbo.files, q.get("run", ""), float(q.get("since") or 0))
+    if not paths:
+        raise ValueError("No new pictures in this run yet" if q.get("since") else "No pictures in this run yet")
+    name = f"turbo-{q['run']}{'-new' if q.get('since') else ''}.zip"
+    return await gallery.zip_response(request, paths, name=name)
+
+
+@routes.post("/api/serene/settings")
+async def serene_settings(request):
+    """Settings a picture was made with, as Serene's form: a multipart field 'file' (a picture from this device)
+    or JSON {"path": a gallery path} / {"view": a result}. Reads Serene's own stamp, ComfyUI's graph or
+    A1111/Forge/Civitai parameters and matches the model and LoRAs to what is installed."""
+    library = request.app["store"].all("library") if "store" in request.app else []
+    if request.content_type.startswith("multipart/"):
+        reader = await request.multipart()
+        field = await reader.next()
+        while field is not None and field.name != "file":
+            field = await reader.next()
+        if field is None:
+            raise ValueError("Send the picture as a multipart field named 'file'")
+        data, name = bytes(await field.read()), field.filename or ""
+        if len(data) > 64 << 20:
+            raise ValueError("That file is too big to be a picture")
+    else:
+        b = await _body(request)
+        if b.get("view"):
+            _, data = await create.view(b["view"])
+            name = str(b["view"].get("filename") or "")
+        else:
+            path = gallery.file_path(str(b.get("path") or ""))
+            data, name = await asyncio.to_thread(path.read_bytes), path.name
+    return ok(await asyncio.to_thread(picture_settings.read, data, name, serene._installed(), library))
 
 
 @routes.post("/api/serene/turbo/hub")

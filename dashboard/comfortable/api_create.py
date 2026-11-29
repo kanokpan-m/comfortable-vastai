@@ -1,7 +1,7 @@
 """Routes of the Create screen (create.py): starter forms, runs, uploads from the phone, job results."""
 from aiohttp import web
 
-from . import create
+from . import create, serene
 from .api import _body, ok
 
 routes = web.RouteTableDef()
@@ -25,8 +25,10 @@ async def create_upload(request):
 
 @routes.get("/api/create/jobs")
 async def create_jobs(request):
-    ids = [i for i in (request.query.get("ids") or "").split(",") if i]
-    return ok({"jobs": await create.jobs(ids[:50])})
+    ids = [i for i in (request.query.get("ids") or "").split(",") if i][:50]
+    fed = set(serene.feeding(ids))  # a big Serene press's jobs still being fed to ComfyUI: queued, as far as anyone waits
+    asked = await create.jobs([i for i in ids if i not in fed]) if len(fed) < len(ids) else []
+    return ok({"jobs": asked + [{"id": i, "state": "queued"} for i in ids if i in fed]})
 
 
 @routes.get("/api/create/view")
@@ -37,8 +39,14 @@ async def create_view(request):
 
 @routes.post("/api/create/cancel")
 async def create_cancel(request):
+    """{"prompt_id": id} or {"prompt_ids": [ids]} (Serene's Stop all: one look at the queue for every job)."""
     b = await _body(request)
-    return ok(await create.cancel(str(b.get("prompt_id") or "")))
+    ids = [str(p) for p in b["prompt_ids"] if p][:20000] if isinstance(b.get("prompt_ids"), list) else [str(b.get("prompt_id") or "")]
+    gone = serene.unfeed(ids)  # not in ComfyUI yet: just never fed to it
+    left = [i for i in ids if i and i not in gone]
+    if left:
+        await create.cancel(left if isinstance(b.get("prompt_ids"), list) else left[0])
+    return ok({"cancelled": b.get("prompt_ids") if isinstance(b.get("prompt_ids"), list) else b.get("prompt_id")})
 
 
 @routes.get("/api/create/{id}")

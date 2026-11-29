@@ -10,12 +10,20 @@ Speed comes from how the graph is built, not from extra software:
   * node ids are stable ("model", "lora1", "pos", ...), so ComfyUI's own cache skips everything that
     did not change between runs: models stay loaded, a prompt is encoded once, a ControlNet map is
     made once. Changing the seed re-runs only the sampler and the VAE decode.
-  * several pictures are one batch in one job, not one job each.
+  * several pictures are one batch in one job, not one job each (up to `batch` a job; more pictures are
+    more jobs, so any number can be asked for without running out of GPU memory).
   * "fast" uses the family's distilled model or speed LoRA when it is installed (4-8 steps, CFG 1).
   * "draft" decodes with the family's tiny VAE and shows the picture without saving it.
   * a new Generate can drop the jobs still waiting from the last one (replace).
 The instance-side half (models kept on the GPU, CPU threads capped at the container's quota) is speedup.py.
+
+Batch modifiers (`modifiers`) make each picture of a press different: random tags from pools, big seed
+jumps, a setting swept from one value to another, a random shape; {a|b|c} in the prompt picks anew for each
+picture. Such pictures are one job each (a batch shares one prompt, one seed and one size).
+Every picture carries the request that made it (a "serene" text chunk next to ComfyUI's "prompt"), so
+Load settings (picture_settings.py) gives the form back exactly.
 """
+import asyncio
 import random
 import re
 import time
@@ -83,6 +91,45 @@ PREPROCESSORS = ("none", "canny", "lineart", "pose")
 POSE_MODEL = "sdpose_wholebody_fp16.safetensors"
 IPADAPTER_PRESETS = ("PLUS (high strength)", "STANDARD (medium strength)", "VIT-G (medium strength)", "PLUS FACE (portraits)")
 MAX_LORAS = 64  # a typing mistake guard, not a design limit
+BATCH = 8           # pictures in one job when a press makes more: what a GPU takes at once (a request's `batch` raises it)
+MAX_BATCH = 64
+MAX_COUNT = 10000   # pictures in one press: a typing mistake guard (turbo is for nonstop runs)
+SEED_RANGE = 2 ** 50
+JUMP = (10 ** 12, 2 ** 49)  # the extreme seed jumper: each picture this far (at random) from the one before
+
+# Quality tags, as the catalog's starters and model pages write them (illustrious-* starters; the anima-turbo
+# and cyberrealistic-pony pack notes). Natural-language models (Z-Image, Krea 2, MOSS, Qwen) take none.
+QUALITY = {
+    "illustrious": "masterpiece, best quality, amazing quality, very aesthetic, absurdres, newest",
+    "pony": "score_9, score_8_up, score_7_up",
+    "anima": "masterpiece, best quality, score_7",
+}
+
+# The detailer: Impact Pack's FaceDetailer finds each face (or hand, ...) with an Ultralytics detector and
+# redraws it at full size. Its settings are the illustrious-hentai starter's (catalog/workflows).
+DETAIL_NODES = ("FaceDetailer", "UltralyticsDetectorProvider")
+DETAIL_PACK = "face-detailer-kit"  # the catalog pack with the detectors and both node packs
+DETECTOR = "bbox/face_yolov8m.pt"
+DETAIL_SETTINGS = {
+    "guide_size": 512, "guide_size_for": True, "max_size": 1024, "feather": 5, "noise_mask": True, "force_inpaint": True,
+    "bbox_threshold": 0.5, "bbox_dilation": 10, "bbox_crop_factor": 3, "sam_detection_hint": "center-1", "sam_dilation": 0,
+    "sam_threshold": 0.93, "sam_bbox_expansion": 0, "sam_mask_hint_threshold": 0.7, "sam_mask_hint_use_negative": "False",
+    "drop_size": 10, "wildcard": "", "cycle": 1, "inpaint_model": False, "noise_mask_feather": 20, "tiled_encode": False,
+    "tiled_decode": False,
+}
+
+
+def quality_of(name, family, base_model=""):
+    """Which QUALITY set a model takes: Pony and Illustrious/NoobAI checkpoints differ, Anima has its own."""
+    t = f"{base_model} {name}".lower()
+    if family == "anima":
+        return "anima"
+    if family == "sdxl":
+        if "pony" in t:
+            return "pony"
+        if re.search(r"illustrious|noob|\bwai\b|wai[-_]", t):
+            return "illustrious"
+    return ""
 
 
 def family_of(name, folder="", base_model=""):
@@ -131,7 +178,9 @@ def options(info=None, library=()):
         for name in sorted(have.get(folder, ()), key=str.lower):
             if name == POSE_MODEL or "rt_detr" in name.lower():
                 continue
-            found.append({"name": name, "folder": folder, "family": family_of(name, folder, base.get(name.split("/")[-1].lower(), ""))})
+            b = base.get(name.split("/")[-1].lower(), "")
+            fid = family_of(name, folder, b)
+            found.append({"name": name, "folder": folder, "family": fid, "quality": quality_of(name, fid, b)})
     info = info or {}
     fams = []
     for fid, f in FAMILIES.items():
@@ -155,20 +204,32 @@ def options(info=None, library=()):
         })
     sampler = (((info.get("KSampler") or {}).get("input") or {}).get("required") or {})
 
-    def combo(spec):  # ["a", "b"] in old ComfyUI, ["COMBO", {"options": [...]}] in new
-        if not spec:
-            return []
-        return spec[0] if isinstance(spec[0], list) else ((spec[1] if len(spec) > 1 else {}).get("options") or [])
+    detectors = _combo(((info.get("UltralyticsDetectorProvider") or {}).get("input") or {}).get("required", {}).get("model_name"))
+    if not detectors:  # ComfyUI not answering (or the node pack missing): what is on disk
+        detectors = sorted((n for n in have.get("ultralytics", ()) if n.split("/")[0] in ("bbox", "segm")), key=str.lower)
+    from . import prompt_tags
     return {
         "families": fams, "models": found,
         "vaes": sorted(have.get("vae", ()), key=str.lower), "loras": sorted(have.get("loras", ()), key=str.lower),
         "controlnets": sorted(have.get("controlnet", ()), key=str.lower), "patches": sorted(have.get("model_patches", ()), key=str.lower),
         "upscalers": sorted(have.get("upscale_models", ()), key=str.lower),
-        "samplers": combo(sampler.get("sampler_name")), "schedulers": combo(sampler.get("scheduler")),
+        "samplers": _combo(sampler.get("sampler_name")), "schedulers": _combo(sampler.get("scheduler")),
         "preprocessors": [p for p in PREPROCESSORS if p != "pose" or _find(have.get("checkpoints", ()), POSE_MODEL)],
         "edit_model": next((m for fid in EDIT_ORDER for m in found if m["family"] == fid), None),
         "comfy": bool(info),
+        # nodes: the detailer's nodes this ComfyUI lacks (None: ComfyUI not answering, so not known)
+        "detail": {"nodes": [n for n in DETAIL_NODES if n not in info] if info else None, "detectors": detectors,
+                   "default": next((d for d in detectors if "face" in d.lower()), detectors[0] if detectors else DETECTOR), "pack": DETAIL_PACK},
+        "quality": QUALITY, "presets": prompt_tags.presets(),
+        "limits": {"batch": BATCH, "max_batch": MAX_BATCH, "max_count": MAX_COUNT},
     }
+
+
+def _combo(spec):
+    """A combo input's choices: ["a", "b"] in old ComfyUI, ["COMBO", {"options": [...]}] in new."""
+    if not spec:
+        return []
+    return spec[0] if isinstance(spec[0], list) else ((spec[1] if len(spec) > 1 else {}).get("options") or [])
 
 
 def _tiny_vae(f, have):
@@ -220,6 +281,25 @@ def _picture(g, nid, name, w, h, upscaler=None):
     return g.add(nid, "ImageScale", image=img, upscale_method="lanczos", width=w, height=h, crop="center")
 
 
+def _detailers(req, fam, edit):
+    """The detail passes asked for: [{detector, denoise, steps, prompt}], checked. A face pass is
+    {"detector": "bbox/face_yolov8m.pt"}; a hand pass names a hand detector; segm/ detectors also give masks."""
+    out = []
+    for d in req.get("detailers") or []:
+        if not isinstance(d, dict) or d.get("on") is False:
+            continue
+        det = str(d.get("detector") or DETECTOR).strip()
+        if ".." in det or det.startswith(("/", "\\")) or not det.endswith(".pt"):
+            raise ValueError(f"Not a detector: {det}")
+        out.append({"detector": det, "denoise": _num(d.get("denoise"), 0.4, 0.05, 1.0), "steps": _num(d.get("steps"), 0, 0, 200, int),
+                    "prompt": str(d.get("prompt") or "").strip()})
+    if out and fam["scheduler"] == "manual":
+        raise ValueError(f"{fam['label']} runs its own fixed steps: the face detailer can't redraw with it")
+    if out and edit:
+        raise ValueError("Fix faces works when generating, not in Edit")
+    return out[:8]
+
+
 def _control_map(g, nid, c, w, h):
     pre = str(c.get("preprocessor") or "none")
     if pre not in PREPROCESSORS:
@@ -265,7 +345,7 @@ def build(req, have=None):
         raise ValueError(f"Can't tell what kind of model {name} is: choose its type")
     fam = FAMILIES[fid]
     w, h = _size(req, fam)
-    count = _num(req.get("count"), 1, 1, 8, int)
+    count = _num(req.get("count"), 1, 1, MAX_BATCH, int)  # this job's batch; run() splits bigger asks into jobs
     prompt = str(req.get("prompt") or "")
     negative = str(req.get("negative") or "")
     image, mask = req.get("image") or None, req.get("mask") or None
@@ -328,6 +408,7 @@ def build(req, have=None):
             model, clip = [f"lora{i}", 0], [f"lora{i}", 1]
         else:
             model = g.add(f"lora{i}", "LoraLoaderModelOnly", model=model, lora_name=lora, strength_model=sm)
+    detailers = _detailers(req, fam, edit)
 
     # -- pictures brought in ------------------------------------------------------------------------------
     upscaler = str(req.get("upscaler") or "").strip() or None
@@ -346,6 +427,8 @@ def build(req, have=None):
     # -- model patches: sampling shift, ControlNets that patch the model, IP-Adapter ------------------------
     if fam.get("shift") is not None:
         model = g.add("shift", "ModelSamplingAuraFlow", model=model, shift=_num(req.get("shift"), fam["shift"], 0.0, 100.0), sampling="flow")
+    # the detailer redraws small crops: the model with its LoRAs, without the patches made for the whole picture
+    detail_model, detail_clip = model, clip
     if ref_kind == "krea2":
         model = g.add("flux-shift", "ModelSamplingFlux", model=model, max_shift=1.15, base_shift=0.5, width=w, height=h)
     if ref_kind == "ipadapter":
@@ -380,7 +463,7 @@ def build(req, have=None):
                           strength=strength, start_percent=start, end_percent=end)
 
     # -- the prompt ----------------------------------------------------------------------------------------
-    latent = None
+    latent, detail_cond = None, None
     if fid == "qwen21":
         imgs = ([src] if src and edit else []) + ref_imgs
         enc = {f"images.image_{i}": img for i, img in enumerate(imgs, 1)}
@@ -411,6 +494,8 @@ def build(req, have=None):
             neg = g.add("neg", "ConditioningZeroOut", conditioning=pos)
         else:
             neg = g.add("neg", "CLIPTextEncode", text=negative, clip=clip)
+        if ref_kind != "krea2":
+            detail_cond = (pos, neg)  # plain text, before any ControlNet: what the detailer redraws with
     for i, cmap, cname, strength, start, end in maps:
         g.add(f"control{i}-model", "ControlNetLoader", control_net_name=cname)
         g.add(f"control{i}", "ControlNetApplyAdvanced", positive=pos, negative=neg, control_net=[f"control{i}-model", 0], image=cmap, vae=vae,
@@ -444,9 +529,26 @@ def build(req, have=None):
         out = g.add("sample", "KSampler", model=model, positive=pos, negative=neg, latent_image=latent, seed=seed, steps=steps, cfg=cfg,
                     sampler_name=sampler, scheduler=scheduler, denoise=denoise)
     draft = bool(req.get("draft")) and _tiny_vae(fam, have)
+    full_vae = vae
     if draft:  # a quick look: the tiny VAE decodes in a fraction of the time, nothing is saved
         vae = g.add("tiny-vae", "VAELoader", vae_name=draft)
     img = g.add("decode", "VAEDecode", samples=out, vae=vae)
+    # -- detail passes: each face (hand, ...) found and redrawn at full size; not for drafts and Ideate ------
+    if detailers and not draft and not req.get("quick"):
+        if detail_cond is None:
+            dpos = g.add("detail-pos", "CLIPTextEncode", text=prompt, clip=detail_clip)
+            dneg = (g.add("detail-neg", "ConditioningZeroOut", conditioning=dpos) if fam["negative"] != "text"
+                    else g.add("detail-neg", "CLIPTextEncode", text=negative, clip=detail_clip))
+            detail_cond = (dpos, dneg)
+        for i, d in enumerate(detailers, 1):
+            det = g.add(f"detail{i}-detector", "UltralyticsDetectorProvider", model_name=d["detector"])
+            dpos = detail_cond[0]
+            if d["prompt"]:  # added to the prompt for this pass: "detailed eyes, smile"
+                dpos = g.add(f"detail{i}-pos", "CLIPTextEncode", text=", ".join(t for t in (prompt.strip(), d["prompt"]) if t), clip=detail_clip)
+            extra = {"segm_detector_opt": [f"detail{i}-detector", 1]} if d["detector"].startswith("segm/") else {}
+            img = g.add(f"detail{i}", "FaceDetailer", image=img, model=detail_model, clip=detail_clip, vae=full_vae, positive=dpos,
+                        negative=detail_cond[1], bbox_detector=det, seed=seed, steps=d["steps"] or steps, cfg=cfg, sampler_name=sampler,
+                        scheduler=scheduler, denoise=d["denoise"], **DETAIL_SETTINGS, **extra)
     if mask_out and src:  # everything outside the mask stays exactly as it was
         img = g.add("paste", "ImageCompositeMasked", destination=src, source=img, mask=mask_out, x=0, y=0, resize_source=True)
     if draft:
@@ -454,7 +556,8 @@ def build(req, have=None):
     else:
         g.add("save", "SaveImage", images=img, filename_prefix=f"serene/{fid}{'-upscaled' if req.get('upscaled') else ''}")
     return g, {"family": fid, "seed": seed, "steps": steps, "cfg": cfg, "sampler": sampler, "scheduler": scheduler, "denoise": denoise,
-               "width": w if isinstance(w, int) else None, "height": h if isinstance(h, int) else None, "draft": bool(draft)}
+               "width": w if isinstance(w, int) else None, "height": h if isinstance(h, int) else None, "draft": bool(draft),
+               "count": count, "detailers": len(detailers) if not draft and not req.get("quick") else 0}
 
 
 def check_nodes(graph, info):
@@ -462,40 +565,240 @@ def check_nodes(graph, info):
     return sorted({n["class_type"] for n in graph.values() if n["class_type"] not in info}) if info else []
 
 
-_last = []  # prompt ids of the last Serene run, so the next one can replace what is still waiting
+# ---- one press: how many jobs, and what makes each picture different (batch modifiers) ------------------
+_CHOICE = re.compile(r"(?<!\\)\{([^{}]*\|[^{}]*)\}")
+SWEEPS = ("cfg", "steps", "denoise", "shift", "detail")  # and "lora:<index>": that LoRA's strength
+
+
+def vary(text, rng=random):
+    """{a|b|c} -> one of them, picked anew for every picture (brackets with no | are left alone, \\{ too)."""
+    return _CHOICE.sub(lambda m: rng.choice(m.group(1).split("|")).strip(), str(text or ""))
+
+
+def _pools(mods):
+    """Random-tag pools: [(tags, fewest, most)] to pick from for each picture; empty ones left out."""
+    out = []
+    for p in (mods.get("pools") or [])[:32]:
+        if not isinstance(p, dict) or p.get("on") is False:
+            continue
+        tags = p.get("tags")
+        if isinstance(tags, str):
+            tags = re.split(r"[,\n]", tags)
+        tags = list(dict.fromkeys(str(t).strip() for t in tags or [] if str(t).strip()))
+        if not tags:
+            continue
+        lo = _num(p.get("pick"), 1, 0, len(tags), int)
+        hi = max(lo, _num(p.get("pick_max"), lo, 0, len(tags), int))
+        if hi:
+            out.append((tags, lo, hi))
+    return out
+
+
+def _sweep(mods):
+    s = mods.get("sweep") or {}
+    param = str(s.get("param") or "").strip()
+    if not param:
+        return None
+    if param not in SWEEPS and not re.fullmatch(r"lora:\d+", param):
+        raise ValueError(f"Can't sweep {param}")
+    try:
+        return param, float(s.get("from")), float(s.get("to"))
+    except (TypeError, ValueError):
+        raise ValueError("A sweep needs a from and a to value") from None
+
+
+def _shapes(mods):
+    out = []
+    for s in (mods.get("shapes") or [])[:16]:
+        try:
+            w, h = int(s[0]), int(s[1])
+        except (TypeError, ValueError, IndexError, KeyError):
+            continue
+        out.append((max(256, min(4096, w)) // 16 * 16, max(256, min(4096, h)) // 16 * 16))
+    return out
+
+
+def _with_tags(prompt, tags):
+    body = str(prompt or "").rstrip().rstrip(",").rstrip()
+    return ", ".join([body, *tags]) if body else ", ".join(tags)
+
+
+def _swept(r, param, v):
+    """The request with `param` set to `v` (one picture of a sweep); returns the value as used."""
+    if param == "steps":
+        r["steps"] = v = max(1, round(v))
+    elif param in ("cfg", "denoise", "shift"):
+        r[param] = v = round(v, 3)
+    elif param == "detail":
+        r["detailers"] = [{**d, "denoise": round(v, 3)} if i == 0 else d for i, d in enumerate(r.get("detailers") or [])]
+        v = round(v, 3)
+    else:
+        i = int(param.split(":")[1])
+        loras = [dict(l) for l in r.get("loras") or []]
+        if i >= len(loras):
+            raise ValueError("The LoRA to sweep isn't in the list")
+        loras[i]["strength"] = v = round(v, 3)
+        r["loras"] = loras
+    return v
+
+
+def vary_one(base, rng, mods, index=0, total=1):
+    """One picture's request from a press's: {a|b} picked, pool tags added, the sweep's value for picture
+    `index` of `total`, a random shape. Returns (request, what changed). Turbo calls it once a job."""
+    r, what = dict(base), {}
+    prompt, negative = vary(r.get("prompt"), rng), vary(r.get("negative"), rng)
+    if prompt != str(r.get("prompt") or "") or negative != str(r.get("negative") or ""):
+        what["varied"] = True
+    r["prompt"], r["negative"] = prompt, negative
+    picks = []
+    for tags, lo, hi in _pools(mods):
+        picks += rng.sample(tags, rng.randint(lo, hi))
+    if picks:
+        r["prompt"] = _with_tags(r["prompt"], picks)
+        what.update(tags=picks, varied=True)
+    sweep = _sweep(mods)
+    if sweep:
+        param, a, b = sweep
+        what[param.replace(":", "")] = _swept(r, param, a + (b - a) * index / (total - 1) if total > 1 else a)
+    shapes = _shapes(mods)
+    if shapes:
+        r["width"], r["height"] = rng.choice(shapes)
+        what["shape"] = f"{r['width']}×{r['height']}"
+    return r, what
+
+
+def plan(req):
+    """The jobs one press makes: [(request, pictures, what changed)]. `count` pictures (times `runs`, Ideate's
+    drafts, each its own job and seed). Pictures that are all alike go in batches of up to `batch` a job, the
+    seed one higher each job. With batch modifiers or {a|b} choices each picture is its own job, made
+    different as asked; the press's seed also seeds the random picks, so the same seed gives the same pictures."""
+    count = _num(req.get("count"), 1, 1, MAX_COUNT, int)
+    runs = _num(req.get("runs"), 1, 1, MAX_COUNT, int)
+    total = min(MAX_COUNT, count * runs)
+    batch = _num(req.get("batch"), BATCH, 1, MAX_BATCH, int)
+    seed = _num(req.get("seed"), None, -1, 2 ** 63, int)
+    if seed is None or seed < 0:
+        seed = random.randint(0, SEED_RANGE)
+    mods = req.get("modifiers") or {}
+    base = {k: v for k, v in req.items() if k not in ("modifiers", "runs", "count", "batch", "replace", "seed")}
+    jump = bool(mods.get("seed_jump"))
+    choices = any(_CHOICE.search(str(req.get(k) or "")) for k in ("prompt", "negative"))
+    if not (runs > 1 or jump or choices or _pools(mods) or _sweep(mods) or _shapes(mods)):
+        return [({**base, "count": min(batch, total - i), "seed": seed + i // batch}, min(batch, total - i), {})
+                for i in range(0, total, batch)]
+    rng = random.Random(seed)
+    jobs, s = [], seed
+    for i in range(total):
+        if i:
+            s = (s + rng.randint(*JUMP)) % SEED_RANGE if jump else s + 1
+        r, what = vary_one(base, rng, mods, i, total)
+        jobs.append(({**r, "count": 1, "seed": s}, 1, what))
+    return jobs
+
+
+def stamp(r, used, what):
+    """What goes into the picture (its "serene" text chunk): the request that made it, seed and all."""
+    keep = {k: v for k, v in r.items() if k not in ("replace", "runs", "count", "batch", "modifiers", "quick") and v not in (None, "")}
+    if what.get("varied"):
+        keep.pop("source", None)  # the typed prompt no longer gives this picture's prompt
+    numbers = {k: used[k] for k in ("steps", "cfg", "sampler", "scheduler", "denoise", "width", "height") if used.get(k) is not None}
+    return {**keep, "seed": used["seed"], "family": used["family"], "used": numbers, "v": 1}
+
+
+_last = []  # prompt ids of the recent Serene presses, so the next one can replace what is still waiting
+INLINE = 50  # jobs queued before run() answers; a bigger press's others are fed to ComfyUI in the background
+_feed = {"task": None, "ids": set()}  # the background feed: ids given out but not queued in ComfyUI yet
+
+
+def feeding(ids):
+    """Which of `ids` are still waiting to be fed to ComfyUI (they count as queued)."""
+    return [i for i in ids if i in _feed["ids"]]
+
+
+def unfeed(ids=None):
+    """Drop jobs not fed to ComfyUI yet (Stop all, cancel, a press that replaces): all of them without `ids`."""
+    gone = set(_feed["ids"]) if ids is None else _feed["ids"] & set(ids)
+    _feed["ids"] -= gone
+    return gone
+
+
+async def _post(graph, r, used, what, pid=None):
+    body = {"prompt": graph, "client_id": create.CLIENT_ID,
+            "extra_data": {"preview_method": "auto", "extra_pnginfo": {"serene": stamp(r, used, what)}, "comfortable": {"workflow": "serene"}}}
+    if pid:
+        body["prompt_id"] = pid  # ComfyUI takes a job id given to it (a UUID)
+    status, resp = await create.comfy("POST", "/prompt", json=body)
+    if status != 200 or not (resp or {}).get("prompt_id"):
+        raise ValueError(create._comfy_error(resp))
+    create._jobs[resp["prompt_id"]] = {"workflow": "serene", "at": time.time()}
+    return resp["prompt_id"]
+
+
+async def _feed_rest(rest, have):
+    """Queues a big press's later jobs in order, skipping any cancelled meanwhile; stops at the first refusal."""
+    try:
+        for pid, r, what in rest:
+            if pid not in _feed["ids"]:
+                continue
+            try:
+                graph, used = build(r, have)
+                await _post(graph, r, used, what, pid)
+            except Exception as exc:
+                log.warning("serene: stopped feeding the press at %s: %s", pid, exc)
+                unfeed([p for p, _, _ in rest])
+                return
+            finally:
+                _feed["ids"].discard(pid)
+    finally:
+        unfeed([p for p, _, _ in rest])
+
+
+def _entry(pid, r, n, what, used, built=True):
+    """What the screen keeps of a job. `used` is the job's own build, or (built=False) the first job's."""
+    request = {k: v for k, v in r.items() if k not in ("replace", "runs", "batch", "modifiers")}
+    if what.get("varied"):
+        request.pop("source", None)
+    w, h = (used["width"], used["height"]) if built else _size(r, FAMILIES[used["family"]])
+    return {"prompt_id": pid, "seed": r.get("seed", used["seed"]), "count": n, "width": w, "height": h, "prompt": r.get("prompt") or "",
+            "vary": {k: v for k, v in what.items() if k != "varied"}, "request": request}
 
 
 async def run(req):
-    """Queue a request. `runs` > 1 queues that many jobs with consecutive seeds (Ideate): each picture is
-    then its own job with its own seed, so any one of them can be made again exactly (Keep, Upscale)."""
-    graph, used = build(req)
-    missing = check_nodes(graph, await create.object_info())
+    """Queue a press: every job plan() makes, each picture stamped with its request (Load settings). The first
+    INLINE jobs are in ComfyUI's queue when this answers; the rest have their ids and follow in the background."""
+    jobs = plan(req)
+    have = _installed()
+    first, used = build(jobs[0][0], have)  # a mistake is reported before anything is queued
+    missing = check_nodes(first, await create.object_info())
     if missing:
         raise ValueError(f"This ComfyUI has no {', '.join(missing)} node: update ComfyUI or install the node pack (Fixer)")
-    if req.get("replace") and _last:
-        _, queue = await create.comfy("GET", "/queue")
-        waiting = [q[1] for q in (queue or {}).get("queue_pending") or [] if q[1] in _last]
-        if waiting:
-            await create.comfy("POST", "/queue", json={"delete": waiting})
-    runs = _num(req.get("runs"), 1, 1, 16, int)
-    ids, seeds = [], []
-    for i in range(runs):
-        if i:
-            graph, _ = build({**req, "seed": used["seed"] + i})
-        status, body = await create.comfy("POST", "/prompt", json={
-            "prompt": graph, "client_id": create.CLIENT_ID,
-            "extra_data": {"preview_method": "auto", "comfortable": {"workflow": "serene", "request": {k: v for k, v in req.items() if k != "replace"}}}})
-        if status != 200 or not (body or {}).get("prompt_id"):
-            if ids:
+    if req.get("replace"):
+        unfeed()  # the last press's jobs not fed yet
+        if _last:
+            _, queue = await create.comfy("GET", "/queue")
+            waiting = [q[1] for q in (queue or {}).get("queue_pending") or [] if q[1] in set(_last)]
+            if waiting:
+                await create.comfy("POST", "/queue", json={"delete": waiting})
+    out = []
+    for i, (r, n, what) in enumerate(jobs[:INLINE]):
+        graph, u = (first, used) if i == 0 else build(r, have)
+        try:
+            pid = await _post(graph, r, u, what)
+        except ValueError:
+            if out:
                 break  # some are queued: report those
-            raise ValueError(create._comfy_error(body))
-        pid = body["prompt_id"]
-        create._jobs[pid] = {"workflow": "serene", "at": time.time()}
-        ids.append(pid)
-        seeds.append(used["seed"] + i)
-    _last[:] = (_last + ids)[-40:]
-    log.info("serene: queued %d job(s) (%s, %s steps)", len(ids), used["family"], used["steps"])
-    return {"prompt_ids": ids, "seeds": seeds, **used}
+            raise
+        out.append(_entry(pid, r, n, what, u))
+    rest = [(str(uuid.uuid4()), r, n, what) for r, n, what in jobs[INLINE:]] if len(out) == min(len(jobs), INLINE) else []
+    if rest:
+        _feed["ids"].update(pid for pid, _, _, _ in rest)
+        out += [_entry(pid, r, n, what, used, built=False) for pid, r, n, what in rest]
+        _feed["task"] = asyncio.create_task(_feed_rest([(pid, r, what) for pid, r, _, what in rest], have))
+    ids = [j["prompt_id"] for j in out]
+    _last[:] = (_last + ids)[-2 * MAX_COUNT:]
+    log.info("serene: %d job(s), %d picture(s) (%s, %s steps)%s", len(ids), sum(j["count"] for j in out), used["family"], used["steps"],
+             f"; {len(rest)} fed in the background" if rest else "")
+    return {"prompt_ids": ids, "seeds": [j["seed"] for j in out], "jobs": out, **used}
 
 
 async def reuse(view):
