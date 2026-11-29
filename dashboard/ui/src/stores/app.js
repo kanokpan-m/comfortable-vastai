@@ -24,6 +24,7 @@ export const useApp = defineStore('app', {
     toasts: [],
     galleryTick: 0,      // bumped when ComfyUI writes new outputs
     previewTick: 0,      // bumped when the sampler sends a new preview picture (Serene)
+    preview: null,       // that preview's {at, prompt_id, node, grid}: whose it is, and a batch's grid layout
     health: null,        // host health result
     healthRunning: false,
     bench: { running: false, step: '', error: '' },
@@ -122,7 +123,7 @@ export const useApp = defineStore('app', {
       on('models', () => { this.loadModels(); this.refreshCatalog() })
       on('settings', (s) => { this.boot.settings = s })
       on('outputs', () => { this.galleryTick++ })
-      on('preview', (p) => { this.previewTick = p.at })
+      on('preview', (p) => { this.previewTick = p.at; this.preview = p })
       on('health', (h) => { this.healthRunning = h.running; if (h.result) this.health = h.result })
       on('benchmark', (b) => { this.bench = b })
       on('backup', (b) => { this.backup = { ...(this.backup || {}), ...b } })

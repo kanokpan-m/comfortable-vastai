@@ -1,0 +1,422 @@
+"""Load settings: the settings a picture was made with, as Serene's form.
+
+Three kinds of picture carry them:
+  * Serene's own (and turbo's): a "serene" text chunk with the request that made it (serene.stamp), exact.
+  * any other ComfyUI picture: the "prompt" chunk, the graph it ran. The sampler is found and followed back:
+    its model input through the LoRA loaders to the checkpoint or diffusion model, its positive and negative
+    to the text, its latent to the size.
+  * A1111, Forge, SD.Next and Civitai pictures: the "parameters" chunk (PNG) or EXIF UserComment (JPEG,
+    WebP): the prompt with <lora:name:weight> tags, "Negative prompt:", then "Steps: 25, Sampler: ...".
+The model and LoRAs are then matched to files on this instance (exact path, then file name, then the
+library's names and hashes); what can't be matched is said in `notes`.
+"""
+import io
+import json
+import re
+
+SAMPLERS = {  # A1111 / Forge sampler names -> ComfyUI's
+    "euler a": "euler_ancestral", "euler": "euler", "lms": "lms", "heun": "heun", "dpm2": "dpm_2", "dpm2 a": "dpm_2_ancestral",
+    "dpm++ 2s a": "dpmpp_2s_ancestral", "dpm++ 2m": "dpmpp_2m", "dpm++ sde": "dpmpp_sde", "dpm++ 2m sde": "dpmpp_2m_sde",
+    "dpm++ 2m sde heun": "dpmpp_2m_sde", "dpm++ 3m sde": "dpmpp_3m_sde", "dpm fast": "dpm_fast", "dpm adaptive": "dpm_adaptive",
+    "lcm": "lcm", "ddim": "ddim", "unipc": "uni_pc", "deis": "deis", "ipndm": "ipndm", "res multistep": "res_multistep",
+    "euler cfg++": "euler_cfg_pp", "euler a cfg++": "euler_ancestral_cfg_pp", "dpm++ 2m cfg++": "dpmpp_2m_cfg_pp",
+}
+SCHEDULERS = {  # A1111 "Schedule type" (and old sampler-name suffixes) -> ComfyUI's
+    "karras": "karras", "exponential": "exponential", "sgm uniform": "sgm_uniform", "simple": "simple", "normal": "normal",
+    "beta": "beta", "ddim": "ddim_uniform", "kl optimal": "kl_optimal", "linear quadratic": "linear_quadratic",
+}
+SAMPLER_NODES = ("KSampler", "KSamplerAdvanced", "SamplerCustom", "SamplerCustomAdvanced")
+MODEL_LOADERS = {"CheckpointLoaderSimple": "ckpt_name", "CheckpointLoader": "ckpt_name", "UNETLoader": "unet_name",
+                 "UnetLoaderGGUF": "unet_name", "ImageOnlyCheckpointLoader": "ckpt_name"}
+LORA_LOADERS = ("LoraLoader", "LoraLoaderModelOnly")
+LATENTS = ("EmptyLatentImage", "EmptySD3LatentImage", "EmptyFlux2LatentImage", "EmptyHunyuanLatentVideo")
+_PARAM = re.compile(r'\s*([\w][\w \-/+]*?):\s*("(?:\\.|[^\\"])*"|[^,]*)(?:,|$)')
+_LORA_TAG = re.compile(r"<(?:lora|lyco):([^:>]+)(?::([-\d.]+))?(?::[^>]*)?>", re.I)
+
+
+# ---- reading the picture ----------------------------------------------------------------------------------
+def texts(data):
+    """{chunk name: text} from a picture: PNG text chunks, and EXIF (UserComment; ComfyUI's "prompt:{...}" WebP strings)."""
+    from PIL import Image
+    out = {}
+    with Image.open(io.BytesIO(data)) as im:
+        out.update({str(k): v for k, v in (im.info or {}).items() if isinstance(v, str)})
+        exif = im.getexif() if hasattr(im, "getexif") else None
+        if exif:
+            for v in exif.values():
+                if isinstance(v, str) and ":" in v:
+                    k, _, val = v.partition(":")
+                    if k in ("prompt", "workflow", "serene"):
+                        out.setdefault(k, val)
+            try:
+                comment = exif.get_ifd(0x8769).get(0x9286)
+            except Exception:
+                comment = None
+            text = _user_comment(comment)
+            if text:
+                out.setdefault("parameters", text)
+        out["_size"] = f"{im.width}x{im.height}"
+    return out
+
+
+def _user_comment(raw):
+    if isinstance(raw, str):
+        return raw.strip("\x00").strip() or None
+    if not isinstance(raw, (bytes, bytearray)) or len(raw) < 8:
+        return None
+    head, body = bytes(raw[:8]), bytes(raw[8:])
+    if head.startswith(b"UNICODE"):
+        # A1111 writes big-endian (piexif), some tools little-endian: the right one reads as mostly plain
+        # ASCII (prompts are), the wrong one as CJK-looking noise
+        tries = [body.decode(enc, "replace") for enc in ("utf-16-be", "utf-16-le")]
+        t = max(tries, key=lambda s: sum(c < "\x80" for c in s))
+        return t.strip("\x00").strip() or None
+    return bytes(body).decode("utf-8", "replace").strip("\x00").strip() or None
+
+
+# ---- the three kinds -------------------------------------------------------------------------------------
+def from_serene(text):
+    d = json.loads(text)
+    if not isinstance(d, dict):
+        raise ValueError("Not Serene settings")
+    keep = ("model", "folder", "family", "prompt", "negative", "width", "height", "loras", "vae", "steps", "cfg", "sampler", "scheduler",
+            "seed", "fast", "edit", "denoise", "detailers", "source", "references", "reference_strength", "upscaler", "shift")
+    return {k: d[k] for k in keep if k in d and d[k] is not None}
+
+
+def _link(v):
+    return v if isinstance(v, list) and len(v) == 2 and isinstance(v[0], (str, int)) else None
+
+
+def _text(graph, v, depth=0):
+    """A text input's value: the string, or followed through the text nodes feeding it."""
+    if isinstance(v, str):
+        return v
+    link = _link(v)
+    if not link or depth > 8 or str(link[0]) not in graph:
+        return None
+    node = graph[str(link[0])]
+    ins = node.get("inputs") or {}
+    if node.get("class_type") == "StringConcatenate":
+        parts = [_text(graph, ins.get(k), depth + 1) for k in ("string_a", "string_b")]
+        return str(ins.get("delimiter", "")).join(p for p in parts if p)
+    for k in ("text", "string", "value", "prompt", "text_g", "Text", "STRING", "positive", "wildcard_text"):
+        t = _text(graph, ins.get(k), depth + 1)
+        if t is not None:
+            return t
+    return None
+
+
+def _cond_text(graph, v, depth=0):
+    """The prompt behind a conditioning input, through ControlNet, combine and zero-out nodes. "" for a zeroed one."""
+    link = _link(v)
+    if not link or depth > 12 or str(link[0]) not in graph:
+        return None
+    node = graph[str(link[0])]
+    cls, ins = node.get("class_type") or "", node.get("inputs") or {}
+    if cls == "ConditioningZeroOut":
+        return ""
+    if link[1] == 1 and "negative_prompt" in ins:  # an encoder with both prompts (Qwen-Image 2.1): output 1
+        return _text(graph, ins["negative_prompt"])
+    if "TextEncode" in cls or cls.startswith("CLIPTextEncode"):
+        for k in ("text", "prompt", "text_g", "t5xxl", "clip_l"):
+            t = _text(graph, ins.get(k))
+            if t is not None:
+                return t
+    if cls == "CFGGuider" or cls.startswith("ControlNetApply") or "Conditioning" in cls or "ReferenceLatent" in cls:
+        for k in ("positive", "conditioning", "conditioning_1", "conditioning_to"):
+            if k in ins:
+                t = _cond_text(graph, ins[k], depth + 1)
+                if t is not None:
+                    return t
+    return None
+
+
+def _value(graph, v, keys=("seed", "noise_seed", "value", "int", "number")):
+    if not _link(v):
+        return v
+    node = graph.get(str(v[0])) or {}
+    for k in keys:
+        x = (node.get("inputs") or {}).get(k)
+        if x is not None and not _link(x):
+            return x
+    return None
+
+
+def from_graph(graph):
+    """Settings from a ComfyUI API graph (the "prompt" chunk)."""
+    if not isinstance(graph, dict):
+        raise ValueError("Not a ComfyUI graph")
+    graph = {str(k): v for k, v in graph.items() if isinstance(v, dict)}
+    samplers = [(nid, n) for nid, n in graph.items() if n.get("class_type") in SAMPLER_NODES]
+    if not samplers:
+        raise ValueError("No sampler in this picture's graph")
+
+    def first_pass(item):  # the sampler that starts from an empty latent: the picture's own size and seed
+        ins = item[1].get("inputs") or {}
+        lat = _link(ins.get("latent_image"))
+        return 0 if lat and (graph.get(str(lat[0])) or {}).get("class_type") in LATENTS else 1
+    nid, node = sorted(samplers, key=first_pass)[0]
+    ins = node.get("inputs") or {}
+    out = {}
+    if node["class_type"] in ("KSampler", "KSamplerAdvanced"):
+        for k, key in (("steps", "steps"), ("cfg", "cfg"), ("sampler_name", "sampler"), ("scheduler", "scheduler"), ("denoise", "denoise")):
+            v = _value(graph, ins.get(k), (k, "value"))
+            if v is not None:
+                out[key] = v
+        seed = _value(graph, ins.get("seed", ins.get("noise_seed")))
+        if seed is not None:
+            out["seed"] = seed
+        pos, neg, model = ins.get("positive"), ins.get("negative"), ins.get("model")
+    else:  # SamplerCustomAdvanced: noise, guider, sampler, sigmas
+        noise = graph.get(str((_link(ins.get("noise")) or [""])[0])) or {}
+        seed = _value(graph, (noise.get("inputs") or {}).get("noise_seed"))
+        if seed is not None:
+            out["seed"] = seed
+        guider = graph.get(str((_link(ins.get("guider")) or [""])[0])) or {}
+        gin = guider.get("inputs") or {}
+        if gin.get("cfg") is not None:
+            out["cfg"] = gin["cfg"]
+        pos, neg, model = gin.get("positive") or gin.get("conditioning"), gin.get("negative"), gin.get("model")
+        samp = graph.get(str((_link(ins.get("sampler")) or [""])[0])) or {}
+        if (samp.get("inputs") or {}).get("sampler_name"):
+            out["sampler"] = samp["inputs"]["sampler_name"]
+    p, n = _cond_text(graph, pos), _cond_text(graph, neg)
+    if p is not None:
+        out["prompt"] = p
+    if n is not None:
+        out["negative"] = n
+    # the model, back through LoRA loaders and patches
+    loras, link, hops = [], _link(model), 0
+    while link and hops < 64 and str(link[0]) in graph:
+        hops += 1
+        mnode = graph[str(link[0])]
+        cls, mins = mnode.get("class_type") or "", mnode.get("inputs") or {}
+        if cls in MODEL_LOADERS:
+            out["model"] = mins.get(MODEL_LOADERS[cls])
+            out["folder"] = "checkpoints" if "ckpt" in MODEL_LOADERS[cls] else "diffusion_models"
+            break
+        if cls in LORA_LOADERS and isinstance(mins.get("lora_name"), str):
+            sm = mins.get("strength_model", 1.0)
+            loras.append({"name": mins["lora_name"], "strength": sm if isinstance(sm, (int, float)) else 1.0})
+        link = _link(mins.get("model"))
+    if loras:
+        out["loras"] = list(reversed(loras))
+    # the size, from the empty latent
+    lat, hops = _link(ins.get("latent_image")), 0
+    while lat and hops < 8 and str(lat[0]) in graph:
+        hops += 1
+        lnode = graph[str(lat[0])]
+        lins = lnode.get("inputs") or {}
+        if lnode.get("class_type") in LATENTS:
+            for k in ("width", "height"):
+                v = _value(graph, lins.get(k), (k, "value", "int"))
+                if isinstance(v, (int, float)):
+                    out[k] = int(v)
+            break
+        if lnode.get("class_type") == "VAEEncode":
+            out["from_picture"] = True
+            break
+        lat = _link(lins.get("samples") or lins.get("latent") or lins.get("latent_image"))
+    detailers = []
+    for dnode in graph.values():  # Impact's FaceDetailer passes: which detector, how strong
+        if dnode.get("class_type") != "FaceDetailer":
+            continue
+        dins = dnode.get("inputs") or {}
+        det = graph.get(str((_link(dins.get("bbox_detector")) or [""])[0])) or {}
+        name = (det.get("inputs") or {}).get("model_name")
+        if isinstance(name, str):
+            detailers.append({"detector": name, "denoise": dins.get("denoise", 0.4) if isinstance(dins.get("denoise"), (int, float)) else 0.4})
+    if detailers:
+        out["detailers"] = detailers
+    for vnode in graph.values():  # a VAE loaded on its own (not the checkpoint's)
+        if vnode.get("class_type") == "VAELoader" and isinstance((vnode.get("inputs") or {}).get("vae_name"), str):
+            name = vnode["inputs"]["vae_name"]
+            if not re.match(r"taesd|taef", name):
+                out.setdefault("vae", name)
+    return out
+
+
+def from_a1111(text):
+    """Settings from A1111-style parameters text."""
+    text = str(text).strip()
+    lines = text.split("\n")
+    params = {}
+    if lines and len(_PARAM.findall(lines[-1])) >= 3:  # the last line holds Steps:, Sampler:, ...
+        params = {k.strip(): v.strip().strip('"') for k, v in _PARAM.findall(lines.pop())}
+    body = "\n".join(lines)
+    prompt, _, negative = body.partition("\nNegative prompt:")
+    if body.startswith("Negative prompt:"):
+        prompt, negative = "", body[len("Negative prompt:"):]
+    out = {}
+    loras = []
+
+    def take(m):
+        try:
+            w = float(m.group(2)) if m.group(2) else 1.0
+        except ValueError:
+            w = 1.0
+        loras.append({"name": m.group(1).strip(), "strength": w})
+        return ""
+    prompt = _LORA_TAG.sub(take, prompt)
+    out["prompt"] = re.sub(r"\s*,\s*,+", ",", re.sub(r"[ \t]+", " ", prompt)).strip().strip(",").strip()
+    out["negative"] = negative.strip()
+    if loras:
+        out["loras"] = loras
+    # ("Denoising strength" is left: in a text-to-image picture it is the hires pass's, not a start picture's)
+    for key, src, kind in (("steps", "Steps", int), ("cfg", "CFG scale", float), ("seed", "Seed", int)):
+        try:
+            if params.get(src):
+                out[key] = kind(float(params[src]))
+        except ValueError:
+            pass
+    size = re.match(r"(\d+)\s*x\s*(\d+)", params.get("Size", ""))
+    if size:
+        out["width"], out["height"] = int(size.group(1)), int(size.group(2))
+    sampler = params.get("Sampler", "").strip()
+    sched = params.get("Schedule type", "").strip().lower()
+    low = sampler.lower()
+    for suffix, sch in (("karras", "karras"), ("exponential", "exponential"), ("sgm uniform", "sgm_uniform")):
+        if low.endswith(" " + suffix):  # old A1111: "DPM++ 2M Karras"
+            low, sched = low[: -len(suffix) - 1], sched or suffix
+    if low in SAMPLERS:
+        out["sampler"] = SAMPLERS[low]
+    if sched in SCHEDULERS:
+        out["scheduler"] = SCHEDULERS[sched]
+    if params.get("Model"):
+        out["model_hint"] = params["Model"]
+    if params.get("Model hash"):
+        out["model_hash"] = params["Model hash"].lower()
+    if params.get("Lora hashes"):
+        out["lora_hashes"] = {k.strip().lower(): v.strip().lower() for k, _, v in
+                              (p.partition(":") for p in params["Lora hashes"].split(",")) if v.strip()}
+    return out
+
+
+# ---- matching to this instance --------------------------------------------------------------------------
+def _stem(name):
+    return re.sub(r"\.(safetensors|ckpt|pt|pth|bin|gguf|sft)$", "", str(name or "").replace("\\", "/").split("/")[-1], flags=re.I).lower()
+
+
+def _match(name, names, library=(), hash_=None, hint=None):
+    """The installed file `name` means: the same path, the same file name, the same name without its
+    extension, a library entry with that name or hash, or (A1111) the model name it was saved under."""
+    names = sorted(names, key=str.lower)
+    if name in names:
+        return name
+    want = [x for x in (_stem(name) if name else "", _stem(hint) if hint else "") if x]
+    for w in want:
+        hit = next((n for n in names if _stem(n) == w), None)
+        if hit:
+            return hit
+    by_file = {str(i.get("filename") or "").replace("\\", "/").split("/")[-1].lower(): i for i in library}
+    for n in names:
+        item = by_file.get(n.split("/")[-1].lower())
+        if not item:
+            continue
+        if hash_ and str(item.get("sha256") or "").lower().startswith(hash_):
+            return n
+        if any(w and w in (str(item.get("name") or "").lower(), _stem(item.get("filename"))) for w in want):
+            return n
+    for w in want:  # "waiNSFWIllustrious_v140" saved as "WAI-NSFW-illustrious-SDXL_v14.safetensors": loosely
+        key = re.sub(r"[^a-z0-9]", "", w)
+        hit = next((n for n in names if key and len(key) >= 6 and key in re.sub(r"[^a-z0-9]", "", _stem(n))), None)
+        if hit:
+            return hit
+    return None
+
+
+def resolve(s, have, library=()):
+    """Matches the settings' model, LoRAs and VAE to this instance's files; returns (settings, notes)."""
+    notes = []
+    models = set(have.get("checkpoints", ())) | set(have.get("diffusion_models", ()))
+    want, hint = s.get("model"), s.pop("model_hint", None)
+    hit = _match(want, models, library, s.pop("model_hash", None), hint)
+    if hit:
+        s["model"] = hit
+        s["folder"] = "checkpoints" if hit in have.get("checkpoints", ()) else "diffusion_models"
+    else:
+        if want or hint:
+            notes.append(f"The model {_stem(want) or hint} isn't on this instance: the one picked now is kept.")
+        s.pop("model", None)
+        s.pop("folder", None)
+        s.pop("family", None)
+    hashes = s.pop("lora_hashes", {}) or {}
+    loras = []
+    for l in s.get("loras") or []:
+        name = str(l.get("name") or "")
+        found = _match(name, have.get("loras", ()), library, hashes.get(_stem(name)) or hashes.get(name.lower()))
+        if found:
+            loras.append({**l, "name": found})
+        else:
+            notes.append(f"LoRA {_stem(name)} isn't on this instance: left out.")
+    if "loras" in s:
+        s["loras"] = loras
+    if s.get("vae"):
+        v = _match(s["vae"], have.get("vae", ()))
+        if v:
+            s["vae"] = v
+        else:
+            notes.append(f"The VAE {_stem(s['vae'])} isn't here: the usual one is used.")
+            s.pop("vae")
+    return s, notes
+
+
+def _own_files(s):
+    """A graph's LoRA chain and VAE include what the model family adds by itself (Serene's speed and reference
+    LoRAs, the family's VAE): those become Fast and the usual VAE again, not LoRAs to add."""
+    from . import serene
+    fid = s.get("family") or (serene.family_of(str(s.get("model") or ""), str(s.get("folder") or "")) if s.get("model") else None)
+    fam = serene.FAMILIES.get(fid) or {}
+    fast = _stem((fam.get("fast") or {}).get("lora"))
+    ref = _stem(fam.get("reference_lora"))
+    loras = []
+    for l in s.get("loras") or []:
+        st = _stem(l.get("name"))
+        if fast and st == fast:
+            s["fast"] = True
+        elif not (ref and st == ref):
+            loras.append(l)
+    if "loras" in s:
+        s["loras"] = loras
+    if s.get("vae") and fam.get("vae") and _stem(s["vae"]) == _stem(fam["vae"]):
+        s.pop("vae")
+
+
+def read(data, filename="", have=None, library=()):
+    """Everything Load settings needs: {"source", "settings", "notes", "size"} for one picture's bytes."""
+    try:
+        t = texts(data)
+    except Exception:
+        raise ValueError(f"{filename or 'This file'} isn't a picture this can read") from None
+    size = t.pop("_size", "")
+    settings, source = None, None
+    if t.get("serene"):
+        try:
+            settings, source = from_serene(t["serene"]), "serene"
+        except ValueError:
+            settings = None
+    if settings is None and t.get("prompt"):
+        try:
+            settings, source = from_graph(json.loads(t["prompt"])), "comfyui"
+        except ValueError:
+            settings = None
+    if settings is None and t.get("parameters"):
+        settings, source = from_a1111(t["parameters"]), "a1111"
+    if settings is None:
+        raise ValueError(f"{filename or 'This picture'} carries no settings (none saved in it, or a site removed them)")
+    notes = []
+    if settings.pop("from_picture", False):
+        notes.append("It was made from a start picture: that picture isn't in the file, so this starts from an empty one.")
+    if source != "serene":
+        _own_files(settings)
+    if have is not None:
+        settings, more = resolve(settings, have, library)
+        notes += more
+    for k in ("steps", "seed", "width", "height"):
+        if k in settings:
+            try:
+                settings[k] = int(settings[k])
+            except (TypeError, ValueError):
+                settings.pop(k)
+    return {"source": source, "settings": settings, "notes": notes, "size": size}

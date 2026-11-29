@@ -1,14 +1,17 @@
 <script setup>
-import { computed, onMounted, reactive, ref, watch } from 'vue'
+import { computed, onMounted, onUnmounted, reactive, ref, shallowRef, watch } from 'vue'
 import { onKeyStroke } from '@vueuse/core'
 import {
   Feather, ImagePlus, X, Plus, ChevronDown, LoaderCircle, Square, Download, Layers, SlidersHorizontal, CircleAlert, Shuffle,
-  Brush, Spline, Images, PencilLine, GraduationCap, Gauge, Trash2, Eye, Sparkles, Maximize2, Check, LayoutGrid, ChevronRight,
+  Brush, Spline, Images, PencilLine, GraduationCap, Gauge, Trash2, Eye, Sparkles, Maximize2, Check, LayoutGrid, ChevronRight, Zap,
+  ScanFace, ImageUp, Tags, Dices, Undo2,
 } from '@lucide/vue'
 import { api } from '../lib/api'
 import { go } from '../lib/route'
 import { useApp } from '../stores/app'
 import { OPEN, useJobs, uploadPicture, viewUrl, inputUrl } from '../lib/jobs'
+import TagPresets from '../components/TagPresets.vue'
+import SereneVariety from '../components/SereneVariety.vue'
 import Btn from '../components/ui/Btn.vue'
 import Tag from '../components/ui/Tag.vue'
 import Bar from '../components/ui/Bar.vue'
@@ -18,6 +21,8 @@ import MaskPainter from '../components/MaskPainter.vue'
 import ModelThumb from '../components/ModelThumb.vue'
 import ModelPicker from '../components/ModelPicker.vue'
 import SereneViewer from '../components/SereneViewer.vue'
+import PromptBox from '../components/PromptBox.vue'
+import { effectivePrompt, parseTagList, promptText, splitTags, tagKey } from '../lib/prompt'
 
 // One screen for every image model: settings on the left, pictures on the right. Pick a model, type,
 // press Generate (or Ideate for quick drafts to choose from), then Keep or Upscale the ones you like.
@@ -44,13 +49,24 @@ const blank = () => ({
   model: '', family: '', edit: false, prompt: '', negative: '', aspect: '3:4', width: 0, height: 0, count: 1, fast: false, draft: false,
   loras: [], vae: '', steps: null, cfg: null, sampler: '', scheduler: '', seed: 0, randomSeed: true,
   image: '', mask: '', denoise: 0.6, controls: [], references: [], referenceStrength: 0.8, replace: false,
-  ideas: 6, upscaler: '', upscaleDenoise: 0.35, tile: 'm', v: 2,
+  ideas: 6, upscaler: '', upscaleDenoise: 0.35, tile: 'm', v: 2, groupsOff: [], negGroupsOff: [],
+  turbo: { minutes: 60, max: null, after: 'keep', highvram: true },
+  // quality tags put before the prompt (the model's own set, or yours), and the usual negative when yours is empty
+  quality: { on: true, style: 'auto', custom: '', negative: true },
+  detailOn: false, detailers: [{ detector: '', denoise: 0.4, prompt: '', on: true }], // the face detailer's passes
+  batch: 8, // pictures per job: a press of more is several jobs
+  mods: { on: false, pools: [], seedJump: false, sweep: { param: '', from: null, to: null }, shapes: [] }, // variety across pictures
 })
 const saved = (() => { try { return JSON.parse(localStorage.getItem(KEY) || '{}') } catch { return {} } })()
 if (saved.v !== 2) saved.replace = false // pressing Generate again now queues more instead of replacing
 const f = reactive({ ...blank(), ...saved, v: 2 })
+for (const [k, v] of Object.entries(blank())) { // settings added since the form was saved: their defaults
+  if (v && typeof v === 'object' && !Array.isArray(v)) f[k] = { ...v, ...(f[k] || {}) }
+}
 watch(f, () => { try { localStorage.setItem(KEY, JSON.stringify(f)) } catch { /* private mode */ } }, { deep: true })
-const open = reactive({ negative: false, tools: !!(f.image || f.controls.length || f.references.length), advanced: false })
+const open = reactive({ negative: false, tools: !!(f.image || f.controls.length || f.references.length), advanced: false, turbo: false,
+  presets: false, variety: f.mods.on })
+const limits = computed(() => opts.value?.limits || { batch: 8, max_batch: 64, max_count: 10000 })
 const previews = reactive({}) // input name -> object URL of what was just uploaded
 
 const models = computed(() => opts.value?.models || [])
@@ -115,10 +131,98 @@ const lorasOn = computed(() => f.loras.filter((l) => l.on !== false).length)
 function toggleLora(l) {
   const i = f.loras.findIndex((x) => x.name === l.name)
   if (i >= 0) return f.loras.splice(i, 1)
-  f.loras.push({ name: l.name, strength: 0.8, title: l.title, on: true })
+  f.loras.push({ name: l.name, strength: 0.8, title: l.title, on: true, tags: true })
   const missing = (l.words || []).filter((w) => !f.prompt.includes(w))
   if (missing.length) f.prompt = `${missing.join(', ')}${f.prompt ? `, ${f.prompt}` : ''}`
 }
+
+// ---- tags: the Danbooru list for autocomplete, and each LoRA's own tags ---------------------------------------
+// A LoRA's own tags are the words it was trained on that Danbooru does not know (its trigger and concept
+// tags: veera, veera_wings), from its file and its library trigger words. They are coloured in the prompt,
+// offered first while typing, and left out of the prompt when the LoRA or its tags are switched off.
+const tagList = shallowRef([])
+const danbooru = computed(() => new Set(tagList.value.map((t) => tagKey(t.name))))
+onMounted(async () => {
+  try {
+    const res = await fetch(api.url('serene/tags'))
+    if (res.ok) tagList.value = parseTagList(await res.text())
+  } catch { /* offline: no autocomplete from Danbooru, the LoRAs' tags still work */ }
+})
+const loraMeta = reactive({}) // file name -> {tags: [[tag, pictures]]} | {error}
+watch(() => f.loras.map((l) => l.name), (names) => {
+  for (const n of names) {
+    if (loraMeta[n]) continue
+    loraMeta[n] = { tags: [] }
+    api.get('serene/lora-tags', { name: n }).then((m) => (loraMeta[n] = m)).catch((e) => (loraMeta[n] = { tags: [], error: e.message }))
+  }
+}, { immediate: true })
+const LORA_COLORS = ['#f59e0b', '#22c55e', '#ec4899', '#a855f7', '#06b6d4', '#ef4444', '#84cc16', '#6366f1']
+// rating and quality words captions often carry: never a LoRA's own
+const NOT_OWN = new Set(['general', 'sensitive', 'questionable', 'explicit', 'safe', 'nsfw', 'sfw', 'masterpiece', 'best quality',
+  'amazing quality', 'high quality', 'good quality', 'normal quality', 'low quality', 'worst quality', 'very aesthetic', 'aesthetic', 'newest', 'recent'])
+function ownTags(l) {
+  const known = danbooru.value
+  const seen = new Set()
+  const out = []
+  const add = (t) => {
+    const k = tagKey(t)
+    if (!k || seen.has(k) || NOT_OWN.has(k) || known.has(k)) return
+    seen.add(k)
+    out.push(t.trim())
+  }
+  for (const w of lib(l.name)?.trigger_words || []) splitTags(w).forEach(add)
+  // From the file: tokens written with underscores (veera_wings, yue_arena_of_valor), and a word without
+  // one only when it is in a quarter of the pictures or more (the trigger: veera). Captions write ordinary
+  // tags with spaces, and the tag list misses some of those (looking away, beige background).
+  const tags = loraMeta[l.name]?.tags || []
+  const most = Math.max(0, ...tags.map(([, n]) => n))
+  for (const [t, n] of tags) if (n >= 2 && (/_/.test(t) || n >= most / 4)) add(t)
+  return out
+}
+const loraTags = computed(() => f.loras.map((l, i) => ({ lora: l, color: LORA_COLORS[i % LORA_COLORS.length], tags: ownTags(l), on: l.on !== false && l.tags !== false })))
+const marks = computed(() => loraTags.value.map((x) => ({ label: x.lora.title, color: x.color, on: x.on, keys: new Set(x.tags.map(tagKey)) })))
+const extraTags = computed(() => loraTags.value.flatMap((x) => x.tags.map((t) => ({ name: t, source: short(x.lora.title), color: x.color }))))
+// tags of LoRAs that are off, unless a LoRA that is on claims them too
+const dropped = computed(() => {
+  const keep = new Set(marks.value.filter((m) => m.on).flatMap((m) => [...m.keys]))
+  return new Set(marks.value.filter((m) => !m.on).flatMap((m) => [...m.keys]).filter((k) => !keep.has(k)))
+})
+const inPrompt = computed(() => new Set(splitTags(f.prompt.replace(/\n/g, ',')).map(tagKey)))
+function addTag(t) {
+  const body = f.prompt.replace(/[\s,]+$/, '')
+  f.prompt = body ? `${body}, ${t}` : t
+}
+
+// ---- quality tags and preset tag lists (tag_presets.json: Danbooru tags) -----------------------------------
+const QUALITY_LABEL = { illustrious: 'Illustrious / NoobAI', pony: 'Pony', anima: 'Anima', custom: 'My own', none: 'None' }
+const qualityStyle = computed(() => (f.quality.style === 'auto' ? picked.value?.quality || '' : f.quality.style))
+const qualityText = computed(() => {
+  const s = qualityStyle.value
+  if (!f.quality.on || !s || s === 'none') return ''
+  return s === 'custom' ? f.quality.custom.trim() : opts.value?.quality?.[s] || ''
+})
+/** The quality tags before the prompt, leaving out the ones it already has. */
+function withQuality(prompt) {
+  const q = qualityText.value
+  if (!q) return prompt
+  const have = new Set(splitTags(prompt.replace(/\n/g, ',')).map(tagKey))
+  const add = splitTags(q).map((t) => t.trim()).filter((t) => t && !have.has(tagKey(t)))
+  return add.length ? [add.join(', '), prompt].filter(Boolean).join(', ') : prompt
+}
+const presets = computed(() => opts.value?.presets || [])
+function addPool(list) {
+  f.mods.pools.push({ label: list.label, tags: list.tags.map(promptText).join(', '), pick: 1, pick_max: 1, on: true })
+  f.mods.on = true
+  open.variety = true
+  app.toast(`${list.label}: each picture gets one at random`, 'success', 'In Variety across pictures, below.')
+}
+
+const sentPrompt = computed(() => withQuality(effectivePrompt(f.prompt, { off: f.groupsOff, drop: dropped.value })))
+const sentNegative = computed(() => {
+  const n = effectivePrompt(f.negative, { off: f.negGroupsOff })
+  return n || (f.quality.on && f.quality.negative && fam.value?.negative === 'text' ? fam.value.default_negative || '' : '')
+})
+const promptChanged = computed(() => sentPrompt.value !== effectivePrompt(f.prompt))
 
 // ---- size -----------------------------------------------------------------------------------------------------
 const ASPECTS = { '1:1': 1, '3:4': 3 / 4, '2:3': 2 / 3, '9:16': 9 / 16, '4:3': 4 / 3, '3:2': 3 / 2, '16:9': 16 / 9 }
@@ -194,8 +298,25 @@ async function addReference(file) {
 const canImage = computed(() => !!fam.value && (fam.value.img2img || fam.value.edit))
 const referenceLabel = computed(() => ({ krea2: 'Style reference', qwen21: 'Reference pictures (people, objects, style)', moss: 'Reference pictures', ipadapter: 'Style / character reference (IP-Adapter)' })[fam.value?.reference] || '')
 
+// ---- the face detailer (Impact Pack's FaceDetailer, serene.py) -----------------------------------------------------
+const detail = computed(() => opts.value?.detail || null)
+// ready: its nodes are in this ComfyUI (null: ComfyUI not answering, so not known) and a detector is installed
+const detailReady = computed(() => !!detail.value && !(detail.value.nodes || []).length && detail.value.detectors.length > 0)
+const canDetail = computed(() => !!fam.value && !fam.value.fixed_sampling && !f.edit)
+const detailUsed = computed(() => f.detailOn && canDetail.value && detailReady.value)
+function detectorLabel(d) {
+  const n = String(d || '').split('/').pop().replace(/\.pt$/, '')
+  const kind = /face/i.test(n) ? 'Faces' : /hand/i.test(n) ? 'Hands' : /person/i.test(n) ? 'People' : /breast|nipple|nsfw|pussy|penis|genital/i.test(n) ? 'NSFW parts' : 'Other'
+  return `${kind} · ${n}`
+}
+function addDetailPass() {
+  const used = new Set(f.detailers.map((d) => d.detector || detail.value?.default))
+  const next = (detail.value?.detectors || []).find((d) => /hand/i.test(d) && !used.has(d)) || (detail.value?.detectors || []).find((d) => !used.has(d)) || ''
+  f.detailers.push({ detector: next, denoise: 0.35, prompt: '', on: true })
+}
+
 // ---- running ------------------------------------------------------------------------------------------------------
-const { jobs, add, cancel, clear } = useJobs('comfortable-serene-jobs', 120)
+const { jobs, addMany, cancel, cancelMany, clear } = useJobs('comfortable-serene-jobs', 120)
 const running = ref('')
 const problems = computed(() => {
   const p = []
@@ -205,40 +326,71 @@ const problems = computed(() => {
   if (f.edit && !f.image) p.push('Add the picture to edit.')
   return p
 })
+const clampInt = (v, lo, hi, d) => Math.max(lo, Math.min(hi, Math.round(Number(v)) || d))
+function modifiers() {
+  const m = f.mods
+  if (!m.on) return undefined
+  const pools = m.pools.filter((p) => p.on !== false && String(p.tags || '').trim())
+    .map((p) => ({ tags: p.tags, pick: Number(p.pick) || 0, pick_max: Math.max(Number(p.pick) || 0, Number(p.pick_max) || 0) }))
+  const sweep = m.sweep.param && Number.isFinite(Number(m.sweep.from)) && Number.isFinite(Number(m.sweep.to))
+    ? { param: m.sweep.param, from: Number(m.sweep.from), to: Number(m.sweep.to) } : undefined
+  const shapes = m.shapes.filter((a) => ASPECTS[a]).map((a) => sized(ASPECTS[a]))
+  return pools.length || sweep || shapes.length || m.seedJump ? { pools, seed_jump: !!m.seedJump, sweep, shapes } : undefined
+}
+const varietySummary = computed(() => {
+  const m = f.mods
+  const parts = []
+  const pools = m.pools.filter((p) => p.on !== false && String(p.tags || '').trim()).length
+  if (pools) parts.push(`${pools} pool${pools > 1 ? 's' : ''}`)
+  if (m.seedJump) parts.push('seed jumps')
+  if (m.sweep.param) parts.push('sweep')
+  if (m.shapes.length) parts.push('shapes')
+  return parts.join(' · ')
+})
 function request() {
   const r = {
-    model: f.model, folder: picked.value?.folder, family: familyId.value, prompt: f.prompt, negative: f.negative, width: f.width, height: f.height,
-    count: f.count, fast: f.fast && !!fam.value?.fast, draft: f.draft && !!fam.value?.draft, replace: f.replace,
+    model: f.model, folder: picked.value?.folder, family: familyId.value, prompt: sentPrompt.value,
+    negative: sentNegative.value, width: f.width, height: f.height,
+    // what was typed (groups, LoRA tags) for "Use its settings" and Load settings: saved in the picture too
+    source: { prompt: f.prompt, negative: f.negative, groupsOff: [...f.groupsOff], negGroupsOff: [...f.negGroupsOff] },
+    count: clampInt(f.count, 1, limits.value.max_count, 1), batch: clampInt(f.batch, 1, limits.value.max_batch, limits.value.batch),
+    fast: f.fast && !!fam.value?.fast, draft: f.draft && !!fam.value?.draft, replace: f.replace,
     loras: f.loras.filter((l) => l.on !== false).map((l) => ({ name: l.name, strength: Number(l.strength) })), vae: f.vae || undefined,
     steps: f.steps || undefined, cfg: f.cfg ?? undefined, sampler: f.sampler || undefined, scheduler: f.scheduler || undefined,
-    seed: f.randomSeed ? undefined : Number(f.seed) || 0, edit: f.edit,
+    seed: f.randomSeed ? undefined : Number(f.seed) || 0, edit: f.edit, modifiers: modifiers(),
   }
   if (f.image && canImage.value) Object.assign(r, { image: f.image, mask: f.mask || undefined, denoise: Number(f.denoise) })
   if (fam.value?.control && f.controls.length) r.controls = f.controls
   if (fam.value?.reference && f.references.length) Object.assign(r, { references: f.references, reference_strength: Number(f.referenceStrength) })
+  if (detailUsed.value) {
+    r.detailers = f.detailers.filter((d) => d.on !== false)
+      .map((d) => ({ detector: d.detector || detail.value.default, denoise: Number(d.denoise), prompt: d.prompt || undefined }))
+  }
   return r
 }
 async function queue(req, kind) {
   const r = await api.post('serene/run', req)
-  const keep = { ...req }
-  delete keep.runs
-  delete keep.replace
-  const batch = Date.now()
-  r.prompt_ids.forEach((id, i) => add(id, {
-    batch, n: i, kind, seed: r.seeds?.[i] ?? r.seed, width: r.width || req.width, height: r.height || req.height, draft: !!r.draft,
-    count: req.count || 1, prompt: String(req.prompt || '').slice(0, 120), req: { ...keep, seed: r.seeds?.[i] ?? r.seed },
-  }))
+  const at = Date.now()
+  const list = r.jobs || r.prompt_ids.map((id, i) => ({ prompt_id: id, seed: r.seeds?.[i] ?? r.seed, count: req.count || 1 }))
+  addMany(list.map((j, i) => ({
+    id: j.prompt_id, batch: at, n: i, kind, seed: j.seed, width: j.width || r.width || req.width, height: j.height || r.height || req.height,
+    draft: !!r.draft, count: j.count || 1, prompt: String(j.prompt ?? req.prompt ?? '').slice(0, 120), vary: j.vary || null,
+    req: { ...(j.request || req), seed: j.seed },
+  })))
   return r
 }
 async function generate(kind = 'generate') {
   if (problems.value.length) return app.toast(problems.value[0], 'error')
+  let req = request()
+  if (kind === 'ideate') {
+    // Quick drafts to choose from: the speed LoRA and the tiny VAE when installed, one job per seed, no detailer.
+    req = { ...req, count: 1, runs: clampInt(f.ideas, 1, limits.value.max_count, 6), seed: undefined, fast: !!fam.value?.fast || req.fast,
+      draft: !!fam.value?.draft, quick: true }
+  }
+  const pictures = (req.count || 1) * (req.runs || 1)
+  if (pictures >= 200 && !confirm(`Queue ${pictures} pictures? They wait in ComfyUI's queue; Stop all drops them.`)) return
   running.value = kind
   try {
-    let req = request()
-    if (kind === 'ideate') {
-      // Quick drafts to choose from: the speed LoRA and the tiny VAE when installed, one job per seed.
-      req = { ...req, count: 1, runs: f.ideas, seed: undefined, fast: !!fam.value?.fast || req.fast, draft: !!fam.value?.draft }
-    }
     const r = await queue(req, kind)
     if (!f.randomSeed) f.seed = r.seed
   } catch (e) {
@@ -265,7 +417,7 @@ const tiles = computed(() => {
   const ordered = [...jobs.value].sort((a, b) => (b.batch || b.at) - (a.batch || a.at) || (a.n || 0) - (b.n || 0))
   for (const j of ordered) {
     if (OPEN.includes(j.state)) {
-      for (let i = 0; i < Math.min(j.count || 1, 8); i++) out.push({ key: `${j.id}-${i}`, job: j, state: 'open', first: i === 0 })
+      for (let i = 0; i < (j.count || 1); i++) out.push({ key: `${j.id}-${i}`, job: j, state: 'open', first: i === 0, i })
     } else if (j.state === 'failed') out.push({ key: j.id, job: j, state: 'failed' })
     else if (j.state === 'done') {
       for (const file of j.files || []) if (isImage(file)) out.push({ key: `${j.id}-${file.filename}`, job: j, file, state: 'done', url: viewUrl(file.view) })
@@ -273,21 +425,79 @@ const tiles = computed(() => {
   }
   return out
 })
+const SHOW_STEP = 240 // tiles drawn at once; a press of thousands draws more on request
+const shown = ref(SHOW_STEP)
+const shownTiles = computed(() => tiles.value.slice(0, shown.value))
 const doneTiles = computed(() => tiles.value.filter((t) => t.state === 'done'))
 const waiting = computed(() => jobs.value.filter((j) => OPEN.includes(j.state)).length)
+const waitingPictures = computed(() => jobs.value.reduce((n, j) => n + (OPEN.includes(j.state) ? j.count || 1 : 0), 0))
 const progress = computed(() => {
   const p = app.comfy?.progress
   return p?.max ? (100 * p.value) / p.max : 0
 })
 // ComfyUI's own word on what runs now beats a job state polled a moment ago.
 const active = (j) => (app.comfy?.running ? app.comfy.running === j.id : j.state === 'running')
-const previewUrl = computed(() => (app.previewTick ? api.url('serene/preview', { t: app.previewTick }) : ''))
+const detailing = computed(() => /^detail/.test(String(app.comfy?.progress?.node || '')))
 const TILE = { s: '150px', m: '220px', l: '320px' }
 const resultsEl = ref(null)
 const viewing = ref(-1)
 const show = (t) => { viewing.value = doneTiles.value.indexOf(t) }
 async function cancelAll() {
-  for (const j of jobs.value.filter((x) => OPEN.includes(x.state))) await cancel(j).catch(() => {})
+  try { await cancelMany(jobs.value.filter((x) => OPEN.includes(x.state))) } catch (e) { app.toast(e.message, 'error') }
+}
+
+// ---- live previews: only a job's own (by prompt id), and every picture of a batch (the extension's grid) ---------------
+const live = shallowRef(null) // {url, prompt, grid: {count, cols, rows} | null}
+const liveUrls = [] // kept a couple of swaps longer: a tile's background may repaint from the one before
+let liveBusy = false
+async function loadPreview() {
+  const p = app.preview
+  if (liveBusy || !p?.prompt_id) return
+  if (p.node && !/^sample/.test(p.node)) return // the detailer's face crops: keep showing the sampler's last
+  if (!jobs.value.some((j) => j.id === p.prompt_id && OPEN.includes(j.state))) return
+  liveBusy = true
+  try {
+    const res = await fetch(api.url('serene/preview', { prompt_id: p.prompt_id, t: p.at }))
+    if (!res.ok) return
+    const g = (res.headers.get('X-Preview-Grid') || '').split(',').map(Number)
+    const url = URL.createObjectURL(await res.blob())
+    liveUrls.push(url)
+    while (liveUrls.length > 3) URL.revokeObjectURL(liveUrls.shift())
+    live.value = { url, prompt: res.headers.get('X-Preview-Prompt') || p.prompt_id, grid: g.length === 3 && g[0] > 1 ? { count: g[0], cols: g[1], rows: g[2] } : null }
+  } catch { /* the next preview will do */ } finally {
+    liveBusy = false
+    if (app.preview && app.preview.at !== p.at) loadPreview() // a newer one came meanwhile
+  }
+}
+watch(() => app.preview?.at, loadPreview)
+onUnmounted(() => liveUrls.forEach((u) => URL.revokeObjectURL(u)))
+/** The style that shows a running tile its own live picture: its cell of a batch's grid, or the whole preview. */
+function livePart(t) {
+  const l = live.value
+  if (!l || l.prompt !== t.job.id) return null
+  if (l.grid) {
+    if (t.i >= l.grid.count) return null
+    const col = t.i % l.grid.cols
+    const row = Math.floor(t.i / l.grid.cols)
+    return { backgroundImage: `url("${l.url}")`, backgroundSize: `${l.grid.cols * 100}% ${l.grid.rows * 100}%`,
+      backgroundPosition: `${l.grid.cols > 1 ? (100 * col) / (l.grid.cols - 1) : 0}% ${l.grid.rows > 1 ? (100 * row) / (l.grid.rows - 1) : 0}%` }
+  }
+  return t.first ? { backgroundImage: `url("${l.url}")`, backgroundSize: 'cover', backgroundPosition: 'center' } : null
+}
+// the phone's thumbnail: the picture being made now, not the last finished one
+const runningLive = computed(() => {
+  const t = tiles.value.find((x) => x.state === 'open' && x.first && active(x.job))
+  return t ? livePart(t) : null
+})
+/** What a batch modifier gave this picture, short: "cfg 6.5", "1216×832". */
+function varyLabel(j) {
+  const v = j.vary || {}
+  const parts = []
+  for (const [k, x] of Object.entries(v)) {
+    if (k === 'tags') continue
+    parts.push(k === 'shape' ? x : `${k.replace(/^lora(\d+)$/, (_, i) => `LoRA ${Number(i) + 1}`)} ${x}`)
+  }
+  return parts.join(' · ')
 }
 
 // ---- what to do with a result -----------------------------------------------------------------------------------
@@ -304,7 +514,7 @@ async function onServer(file) {
 async function keep(t) {
   viewing.value = -1
   try {
-    await queue({ ...t.job.req, draft: false, seed: t.job.seed, runs: 1 }, 'keep')
+    await queue({ ...t.job.req, draft: false, quick: false, seed: t.job.seed, runs: 1 }, 'keep')
   } catch (e) { app.toast('Not started', 'error', e.message) }
 }
 async function upscale(t, scale) {
@@ -315,7 +525,7 @@ async function upscale(t, scale) {
     const image = await onServer(t.file)
     const w = round16((j.width || 1024) * scale)
     const h = round16((j.height || 1024) * scale)
-    await queue({ ...j.req, image, mask: undefined, edit: false, controls: undefined, width: w, height: h, count: 1, runs: 1, draft: false,
+    await queue({ ...j.req, image, mask: undefined, edit: false, controls: undefined, width: w, height: h, count: 1, runs: 1, draft: false, quick: false,
       denoise: Number(f.upscaleDenoise), upscaler: upscaler.value || undefined, upscaled: true, seed: j.seed }, 'upscale')
     app.toast(`Upscaling to ${w} × ${h}`, 'info')
   } catch (e) { app.toast('Not started', 'error', e.message) }
@@ -335,18 +545,96 @@ async function use(t, as) {
     open.tools = true
   } catch (e) { app.toast(e.message, 'error') }
 }
+/** Puts a request's settings in the form: a result's (Use its settings) or a picture's (Load settings). */
+function applySettings(r, { size = true } = {}) {
+  const typed = r.source || {}
+  if (r.model) pickModel(r.model)
+  const known = (v, list) => (v && (!list?.length || list.includes(v)) ? v : '')
+  Object.assign(f, {
+    family: r.family && !picked.value?.family ? r.family : f.family,
+    prompt: typed.prompt ?? r.prompt ?? f.prompt, negative: typed.negative ?? r.negative ?? '',
+    groupsOff: typed.groupsOff || [], negGroupsOff: typed.negGroupsOff || [],
+    loras: (r.loras || []).map((l) => ({ name: l.name, strength: l.strength ?? 1, title: lib(l.name)?.name || short(l.name), on: true, tags: true })),
+    fast: !!r.fast && !!fam.value?.fast, vae: r.vae || '', steps: r.steps || null, cfg: r.cfg ?? null,
+    sampler: known(r.sampler, opts.value?.samplers), scheduler: known(r.scheduler, opts.value?.schedulers),
+  })
+  if (r.seed != null) Object.assign(f, { seed: r.seed, randomSeed: false })
+  if (Array.isArray(r.detailers)) {
+    f.detailOn = r.detailers.length > 0
+    if (r.detailers.length) f.detailers = r.detailers.map((d) => ({ detector: d.detector || '', denoise: d.denoise ?? 0.4, prompt: d.prompt || '', on: true }))
+  }
+  if (size && r.width && r.height) {
+    f.width = round16(r.width)
+    f.height = round16(r.height)
+    sizeFromImage.value = false
+    const ratio = r.width / r.height
+    f.aspect = Object.keys(ASPECTS).reduce((best, a) => (Math.abs(ASPECTS[a] - ratio) < Math.abs(ASPECTS[best] - ratio) ? a : best), '1:1')
+  }
+}
 function useSettings(t) {
   viewing.value = -1
-  const r = t.job.req || {}
-  if (r.model) pickModel(r.model)
-  Object.assign(f, {
-    family: r.family && !picked.value?.family ? r.family : f.family, prompt: r.prompt ?? f.prompt, negative: r.negative ?? f.negative,
-    loras: (r.loras || []).map((l) => ({ ...l, title: lib(l.name)?.name || short(l.name), on: true })), fast: !!r.fast, vae: r.vae || '',
-    steps: r.steps || null, cfg: r.cfg ?? null, sampler: r.sampler || '', scheduler: r.scheduler || '', seed: t.job.seed, randomSeed: false,
-  })
-  if (r.width && r.height && t.job.kind !== 'upscale') { f.width = r.width; f.height = r.height }
+  applySettings({ ...(t.job.req || {}), seed: t.job.seed }, { size: t.job.kind !== 'upscale' })
   app.toast('Settings and seed loaded', 'success')
 }
+
+// ---- Load settings: the settings a picture was made with (picture_settings.py) ---------------------------------------
+const loaded = ref(null) // {name, source, notes, undo, file, url}
+const SOURCE = {
+  serene: 'Made in Serene: every setting is back, seed included.',
+  comfyui: 'Made in ComfyUI: read from the workflow saved in it.',
+  a1111: 'Made in A1111, Forge or Civitai: read from its parameters.',
+}
+async function loadSettings(file) {
+  if (!file) return
+  busy.value = 'settings'
+  try {
+    const fd = new FormData()
+    fd.append('file', file, file.name || 'picture.png')
+    const res = await fetch(api.url('serene/settings'), { method: 'POST', body: fd })
+    const data = await res.json().catch(() => ({}))
+    if (!res.ok) throw new Error(data.error || res.statusText)
+    const undo = JSON.parse(JSON.stringify(f))
+    applySettings(data.settings || {})
+    if (loaded.value?.url) URL.revokeObjectURL(loaded.value.url)
+    loaded.value = { name: file.name || 'the picture', source: data.source, notes: data.notes || [], undo, file, url: URL.createObjectURL(file) }
+  } catch (e) {
+    app.toast('No settings read', 'error', e.message)
+  } finally {
+    busy.value = ''
+  }
+}
+function undoLoad() {
+  Object.assign(f, loaded.value.undo)
+  closeLoaded()
+}
+function closeLoaded() {
+  if (loaded.value?.url) URL.revokeObjectURL(loaded.value.url)
+  loaded.value = null
+}
+async function startFromLoaded() {
+  const file = loaded.value?.file
+  if (!file) return
+  await setImage(file)
+  open.tools = true
+}
+
+// ---- turbo's Download now: the run's pictures as one zip, or the ones since the last download from this browser -------
+const DL_KEY = 'comfortable-serene-turbo-downloads'
+const turboDownloads = reactive((() => { try { return JSON.parse(localStorage.getItem(DL_KEY) || '{}') } catch { return {} } })())
+function downloadTurbo(onlyNew) {
+  const t = turbo.value
+  if (!t?.run || !t.made) return
+  const prev = turboDownloads[t.run]
+  const href = api.url('serene/turbo/zip', { run: t.run, since: onlyNew && prev ? prev.since : undefined })
+  Object.assign(document.createElement('a'), { href, download: `turbo-${t.run}.zip` }).click()
+  turboDownloads[t.run] = { since: t.now, made: t.made }
+  try { localStorage.setItem(DL_KEY, JSON.stringify(turboDownloads)) } catch { /* private mode */ }
+}
+const turboNew = computed(() => {
+  const t = turbo.value
+  const prev = t?.run && turboDownloads[t.run]
+  return prev ? Math.max(0, (t.made || 0) - (prev.made || 0)) : null
+})
 const tileMenu = (t) => [
   t.job.draft && { label: 'Keep (full quality)', icon: Check, onSelect: () => keep(t) },
   tileFam(t)?.img2img && !t.job.draft && { label: 'Upscale ×1.5', icon: Maximize2, onSelect: () => upscale(t, 1.5) },
@@ -358,6 +646,51 @@ const tileMenu = (t) => [
   { label: 'Use its settings and seed', icon: Shuffle, onSelect: () => useSettings(t) },
   { label: 'Save', icon: Download, onSelect: () => Object.assign(document.createElement('a'), { href: t.url, download: t.file.filename }).click() },
 ].filter(Boolean)
+
+// ---- turbo: nonstop generation on the instance (turbo.py) --------------------------------------------------------
+const turbo = ref(null)
+const turboBusy = ref(false)
+const TURBO_ACTIVE = ['starting', 'tuning', 'running', 'draining', 'waiting_download', 'destroy_ready', 'stopping_instance']
+const turboOn = computed(() => TURBO_ACTIVE.includes(turbo.value?.phase))
+const TURBO_PHASE = {
+  starting: 'Starting', tuning: 'Finding the fastest batch size', running: 'Generating', draining: 'Finishing the last jobs',
+  waiting_download: 'Waiting for your PC to copy every picture', destroy_ready: 'Your PC has every picture: the hub destroys the instance',
+  stopping_instance: 'Stopping the instance', done: 'Finished', stopped: 'Stopped', failed: 'Failed',
+}
+async function pollTurbo() { try { turbo.value = await api.get('serene/turbo') } catch { /* dashboard restarting */ } }
+let turboTimer = null
+onMounted(() => { pollTurbo(); turboTimer = setInterval(pollTurbo, 3000) })
+onUnmounted(() => clearInterval(turboTimer))
+const clock = (s) => {
+  s = Math.max(0, Math.round(s || 0))
+  const h = Math.floor(s / 3600)
+  const m = Math.floor((s % 3600) / 60)
+  return h ? `${h}:${String(m).padStart(2, '0')}:${String(s % 60).padStart(2, '0')}` : `${m}:${String(s % 60).padStart(2, '0')}`
+}
+const turboProgress = computed(() => {
+  const t = turbo.value
+  if (!t?.started) return 0
+  if (t.max_pictures) return Math.min(100, (100 * t.made) / t.max_pictures)
+  return Math.min(100, (100 * t.elapsed) / (t.minutes * 60))
+})
+async function startTurbo() {
+  if (problems.value.length) return app.toast(problems.value[0], 'error')
+  const t = f.turbo
+  if (t.after === 'destroy' && !confirm(`After ${t.minutes} minutes${t.max ? ` or ${t.max} pictures` : ''}, and once the hub on your PC has copied every picture, this instance is destroyed: its disk (models, outputs) is deleted for good. If the hub doesn't report within 30 minutes, it's only stopped. Start?`)) return
+  turboBusy.value = true
+  try {
+    const { source, ...req } = request()
+    turbo.value = await api.post('serene/turbo/start', { req, minutes: Number(t.minutes) || 60, max_pictures: Number(t.max) || 0, after: t.after, highvram: !!t.highvram })
+  } catch (e) {
+    app.toast('Turbo not started', 'error', e.message)
+  } finally {
+    turboBusy.value = false
+  }
+}
+async function stopTurbo() {
+  turboBusy.value = true
+  try { turbo.value = await api.post('serene/turbo/stop') } catch (e) { app.toast(e.message, 'error') } finally { turboBusy.value = false }
+}
 
 // ---- instance speed (speedup.py) --------------------------------------------------------------------------------
 const speed = ref(null)
@@ -389,8 +722,30 @@ async function setHighvram(on) {
             <h1 class="text-[15px] font-semibold leading-tight">Serene</h1>
             <p class="truncate text-xs text-fg2">Any model, any LoRAs, every tool</p>
           </div>
+          <label v-if="opts && models.length" class="inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-md px-2.5 text-xs font-medium text-fg2 hover:bg-hover hover:text-fg"
+                 title="Load the settings a picture was made with: Serene, ComfyUI, A1111, Forge or Civitai pictures. You can also drop one here."
+                 @dragover.prevent @drop.prevent="loadSettings($event.dataTransfer.files[0])">
+            <LoaderCircle v-if="busy === 'settings'" class="size-4 animate-spin" /><ImageUp v-else class="size-4" /> From a picture
+            <input type="file" class="sr-only" accept="image/png,image/jpeg,image/webp" @change="loadSettings($event.target.files[0]); $event.target.value = ''" />
+          </label>
           <Btn size="sm" variant="ghost" title="Train a LoRA" @click="go('train')"><GraduationCap class="size-4" /> Train</Btn>
         </header>
+
+        <div v-if="loaded" class="flex gap-3 rounded-xl border border-primary bg-card p-2" role="status">
+          <img :src="loaded.url" alt="" class="size-16 shrink-0 rounded-lg object-cover" />
+          <div class="min-w-0 flex-1 text-xs">
+            <div class="flex items-start gap-1">
+              <p class="min-w-0 flex-1 truncate font-medium">Settings from {{ loaded.name }}</p>
+              <button class="rounded p-0.5 text-fg2 hover:bg-hover hover:text-fg" aria-label="Close" @click="closeLoaded"><X class="size-3.5" /></button>
+            </div>
+            <p class="text-fg2">{{ SOURCE[loaded.source] || 'Read from the picture.' }}</p>
+            <p v-for="n in loaded.notes" :key="n" class="mt-0.5 text-warn">{{ n }}</p>
+            <div class="mt-1.5 flex flex-wrap gap-1.5">
+              <Btn v-if="canImage" size="sm" @click="startFromLoaded"><ImagePlus class="size-3.5" /> Start from this picture too</Btn>
+              <Btn size="sm" variant="ghost" @click="undoLoad"><Undo2 class="size-3.5" /> Undo</Btn>
+            </div>
+          </div>
+        </div>
 
         <p v-if="loadError" class="flex items-start gap-2 rounded-lg bg-[color-mix(in_srgb,var(--destructive-hover)_14%,transparent)] px-3 py-2 text-sm text-danger-hover"><CircleAlert class="mt-0.5 size-4 shrink-0" /> {{ loadError }}</p>
         <p v-else-if="!opts" class="flex items-center gap-2 py-6 text-sm text-fg2"><LoaderCircle class="size-4 animate-spin" /> Loading…</p>
@@ -445,15 +800,46 @@ async function setHighvram(on) {
 
           <!-- Prompt --------------------------------------------------------------------------------------------- -->
           <section>
-            <p class="mb-1.5 text-xs font-medium text-fg2">{{ f.edit ? 'What to change' : 'Prompt' }}</p>
-            <textarea v-model="f.prompt" rows="5" :placeholder="f.edit ? 'make it night · change the dress to red, keep everything else' : 'What to make'"
-                      class="w-full resize-y rounded-xl border border-subtle bg-card px-3 py-2 text-sm leading-relaxed outline-none focus:border-primary" aria-label="Prompt" />
+            <div class="mb-1.5 flex items-center justify-between gap-2">
+              <p class="text-xs font-medium text-fg2">{{ f.edit ? 'What to change' : 'Prompt' }}</p>
+              <button v-if="presets.length && !f.edit" class="flex h-6 items-center gap-1 rounded-md px-1.5 text-xs text-fg2 hover:bg-hover hover:text-fg" :aria-expanded="open.presets"
+                      title="Preset Danbooru tag lists: framing, poses, hair, outfits, places, light, styles, NSFW" @click="open.presets = !open.presets">
+                <Tags class="size-3.5" /> Tag lists <ChevronDown class="size-3 transition-transform" :class="open.presets && 'rotate-180'" />
+              </button>
+            </div>
+            <PromptBox v-model="f.prompt" v-model:off="f.groupsOff" :rows="5" label="Prompt" :marks="marks" :tags="tagList" :extra="extraTags"
+                       :placeholder="f.edit ? 'make it night · change the dress to red, keep everything else' : 'What to make. Tags complete as you type; a line starting with <name begins a group you can switch off.'" />
+            <TagPresets v-if="open.presets && !f.edit" v-model="f.prompt" :lists="presets" class="mt-1.5" @pool="addPool" />
+            <!-- quality tags -->
+            <div v-if="!f.edit" class="mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs">
+              <button role="switch" :aria-checked="f.quality.on" aria-label="Quality tags on" class="relative h-4 w-7 shrink-0 rounded-full transition-colors"
+                      :class="f.quality.on ? 'bg-primary' : 'bg-selected'" @click="f.quality.on = !f.quality.on">
+                <span class="absolute top-0.5 size-3 rounded-full bg-white shadow transition-[left]" :class="f.quality.on ? 'left-[14px]' : 'left-0.5'" />
+              </button>
+              <span class="text-fg2">Quality tags</span>
+              <select v-model="f.quality.style" class="h-6 rounded border border-subtle bg-card px-1 text-[11px]" aria-label="Which quality tags" :disabled="!f.quality.on">
+                <option value="auto">Auto: {{ QUALITY_LABEL[picked?.quality] || 'none for this model' }}</option>
+                <option v-for="(t, k) in opts.quality" :key="k" :value="k">{{ QUALITY_LABEL[k] || k }}</option>
+                <option value="custom">My own</option>
+                <option value="none">None</option>
+              </select>
+              <span v-if="f.quality.on && f.quality.style !== 'custom'" class="min-w-0 flex-1 truncate text-muted" :title="qualityText">{{ qualityText || 'nothing added' }}</span>
+              <input v-if="f.quality.on && f.quality.style === 'custom'" v-model="f.quality.custom" class="h-6 min-w-0 flex-1 rounded border border-subtle bg-card px-1.5 text-[11px]"
+                     placeholder="masterpiece, best quality" aria-label="My quality tags" />
+              <label v-if="f.quality.on && fam?.negative === 'text'" class="flex basis-full items-center gap-1.5 pl-9 text-[11px] text-muted">
+                <input v-model="f.quality.negative" type="checkbox" class="accent-[var(--primary)]" /> and the usual negative when mine is empty
+              </label>
+            </div>
+            <details v-if="promptChanged" class="mt-1 text-xs">
+              <summary class="cursor-pointer text-fg2 hover:text-fg">What the model gets</summary>
+              <p class="mt-1 break-words rounded-lg bg-panel px-2.5 py-1.5 text-fg2">{{ sentPrompt || '(empty)' }}</p>
+            </details>
             <template v-if="fam && fam.negative !== 'zero'">
               <button class="mt-1 flex items-center gap-1 text-xs text-fg2 hover:text-fg" :aria-expanded="open.negative" @click="open.negative = !open.negative">
                 <ChevronRight class="size-3.5 transition-transform" :class="open.negative && 'rotate-90'" /> Negative prompt<span v-if="f.negative && !open.negative" class="text-muted">· set</span>
               </button>
               <div v-if="open.negative" class="mt-1.5">
-                <textarea v-model="f.negative" rows="2" :placeholder="fam.default_negative" class="w-full rounded-lg border border-subtle bg-card px-3 py-2 text-sm outline-none focus:border-primary" aria-label="Negative prompt" />
+                <PromptBox v-model="f.negative" v-model:off="f.negGroupsOff" :rows="2" label="Negative prompt" :tags="tagList" :placeholder="fam.default_negative" />
                 <Btn v-if="fam.default_negative && !f.negative" size="sm" variant="ghost" @click="f.negative = fam.default_negative">Use the usual one</Btn>
               </div>
             </template>
@@ -473,6 +859,43 @@ async function setHighvram(on) {
             <Toggle v-if="fam?.draft" v-model="f.draft" label="Draft" hint="Decoded with the tiny VAE and not saved: Keep the ones you like." />
           </section>
 
+          <!-- Face detailer ------------------------------------------------------------------------------------ -->
+          <section v-if="fam && !f.edit" class="rounded-xl border bg-card px-3 py-2.5" :class="detailUsed ? 'border-primary' : 'border-subtle'">
+            <div class="flex items-start gap-2">
+              <ScanFace class="mt-1.5 size-4 shrink-0" :class="detailUsed ? 'text-primary-hover' : 'text-fg2'" />
+              <Toggle v-model="f.detailOn" label="Fix faces" class="flex-1" hint="Each face is found and redrawn at full size after the picture is made (face detailer)." />
+            </div>
+            <template v-if="f.detailOn">
+              <p v-if="!canDetail" class="mt-1 text-xs text-muted">{{ fam.label }} runs its own fixed steps: the face detailer can't redraw with it.</p>
+              <p v-else-if="!detailReady" class="mt-1.5 flex items-start gap-2 rounded-lg bg-[color-mix(in_srgb,var(--warning)_14%,transparent)] px-3 py-2 text-xs text-warn">
+                <CircleAlert class="mt-0.5 size-4 shrink-0" />
+                <span>Needs the Face &amp; hand detailer kit (Impact Pack, its Subpack and the detector models).
+                  <a class="underline" :href="`#/suggested?pack=${detail?.pack || 'face-detailer-kit'}`">Install it from Suggested</a>, then restart ComfyUI.</span>
+              </p>
+              <div v-else class="mt-1.5 space-y-1.5">
+                <div v-for="(d, i) in f.detailers" :key="i" class="space-y-1.5 rounded-lg bg-panel p-2" :class="d.on === false && 'opacity-60'">
+                  <div class="flex items-center gap-1">
+                    <select v-model="d.detector" class="h-7 min-w-0 flex-1 rounded-md border border-subtle bg-card px-1 text-xs" :aria-label="`Pass ${i + 1}: what to find`">
+                      <option value="">{{ detectorLabel(detail.default) }} (usual)</option>
+                      <option v-for="x in detail.detectors" :key="x" :value="x">{{ detectorLabel(x) }}</option>
+                    </select>
+                    <Btn v-if="f.detailers.length > 1" variant="ghost" size="icon-sm" :aria-label="`Remove pass ${i + 1}`" @click="f.detailers.splice(i, 1)"><X class="size-4" /></Btn>
+                  </div>
+                  <label class="flex items-center gap-2 text-xs text-fg2">Redraw
+                    <input v-model.number="d.denoise" type="range" min="0.1" max="0.8" step="0.05" class="min-w-0 flex-1 accent-[var(--primary)]" :aria-label="`Pass ${i + 1} strength`" />
+                    <span class="w-9 text-right tabular">{{ Math.round(d.denoise * 100) }}%</span>
+                  </label>
+                  <input v-model="d.prompt" class="h-7 w-full rounded-md border border-subtle bg-card px-2 text-xs" :aria-label="`Pass ${i + 1}: added to the prompt`"
+                         placeholder="Added to the prompt for this pass (optional): detailed eyes" />
+                </div>
+                <div class="flex items-center gap-2">
+                  <Btn size="sm" variant="ghost" :disabled="f.detailers.length >= 4" @click="addDetailPass"><Plus class="size-3.5" /> Another pass (hands, …)</Btn>
+                  <span class="min-w-0 flex-1 text-right text-[11px] text-muted">Not for drafts and Ideate: Keep and Upscale add it.</span>
+                </div>
+              </div>
+            </template>
+          </section>
+
           <!-- LoRAs ---------------------------------------------------------------------------------------------- -->
           <section>
             <div class="mb-1.5 flex items-center justify-between">
@@ -485,6 +908,7 @@ async function setHighvram(on) {
                             :width="120" small class="aspect-[4/5] w-11 shrink-0 overflow-hidden rounded-lg transition" :class="l.on === false && 'opacity-40 grayscale'" />
                 <div class="min-w-0 flex-1">
                   <div class="flex items-start gap-1.5">
+                    <span class="mt-[7px] size-2 shrink-0 rounded-full" :style="{ background: loraTags[i]?.color }" title="Its tags are marked in this colour in the prompt" />
                     <p class="min-w-0 flex-1 truncate pt-0.5 text-[13px] font-medium" :class="l.on === false && 'text-muted line-through decoration-1'" :title="l.name">{{ l.title }}</p>
                     <button role="switch" :aria-checked="l.on !== false" :aria-label="`${l.title} on`" :title="l.on === false ? 'Off: not used. Click to switch on.' : 'On. Click to switch off without removing it.'"
                             class="relative mt-0.5 h-4 w-7 shrink-0 rounded-full transition-colors" :class="l.on === false ? 'bg-selected' : 'bg-primary'" @click="l.on = l.on === false">
@@ -496,6 +920,20 @@ async function setHighvram(on) {
                     <input v-model.number="l.strength" type="range" min="-1" max="2" step="0.05" class="min-w-0 flex-1 accent-[var(--primary)]" :aria-label="`${l.title} strength`" />
                     <input v-model.number="l.strength" type="number" step="0.05" class="h-6 w-14 rounded border border-subtle bg-panel px-1 text-right tabular" aria-label="Strength" />
                   </label>
+                  <div v-if="loraTags[i]?.tags.length" class="mt-1.5 flex flex-wrap items-center gap-1">
+                    <button role="switch" :aria-checked="loraTags[i].on" :aria-label="`${l.title} tags in the prompt`" :disabled="l.on === false"
+                            :title="l.on === false ? 'The LoRA is off, so its tags are left out too.' : l.tags === false ? 'Tags off: left out of the prompt. Click to use them.' : 'Tags on. Click to leave them out of the prompt.'"
+                            class="flex h-5 items-center gap-1 rounded-md px-1.5 text-[11px] font-medium disabled:opacity-60"
+                            :class="loraTags[i].on ? 'bg-primary-soft text-primary-hover' : 'bg-selected text-muted line-through'" @click="l.tags = l.tags === false">
+                      Tags {{ loraTags[i].on ? 'on' : 'off' }}
+                    </button>
+                    <button v-for="t in loraTags[i].tags.slice(0, l.showAll ? 60 : 8)" :key="t"
+                            class="h-5 max-w-full truncate rounded-md border px-1.5 text-[11px]"
+                            :class="inPrompt.has(tagKey(t)) ? 'border-transparent text-fg' : 'border-dashed border-subtle text-fg2 hover:text-fg'"
+                            :style="inPrompt.has(tagKey(t)) ? { background: `color-mix(in srgb, ${loraTags[i].color} 26%, transparent)` } : {}"
+                            :title="inPrompt.has(tagKey(t)) ? 'In the prompt' : 'Add to the prompt'" :disabled="inPrompt.has(tagKey(t))" @click="addTag(t)">{{ t }}</button>
+                    <button v-if="loraTags[i].tags.length > 8" class="h-5 px-1 text-[11px] text-fg2 hover:text-fg" @click="l.showAll = !l.showAll">{{ l.showAll ? 'fewer' : `+${loraTags[i].tags.length - 8}` }}</button>
+                  </div>
                 </div>
               </li>
             </ul>
@@ -602,6 +1040,85 @@ async function setHighvram(on) {
             </div>
           </section>
 
+          <!-- Variety across pictures (batch modifiers) ------------------------------------------------------------- -->
+          <section v-if="!f.edit" class="rounded-xl border bg-card" :class="f.mods.on ? 'border-primary' : 'border-subtle'">
+            <button class="flex w-full items-center gap-2 px-3 py-2.5 text-left text-sm font-medium" :aria-expanded="open.variety" @click="open.variety = !open.variety">
+              <Dices class="size-4" :class="f.mods.on ? 'text-primary-hover' : 'text-fg2'" /> <span class="flex-1">Variety across pictures</span>
+              <Tag v-if="f.mods.on && varietySummary" tone="primary">{{ varietySummary }}</Tag>
+              <ChevronDown class="size-4 transition-transform" :class="open.variety && 'rotate-180'" />
+            </button>
+            <div v-if="open.variety" class="border-t border-stroke px-3 py-3">
+              <SereneVariety v-model="f.mods" :presets="presets" :loras="f.loras.filter((l) => l.on !== false)" :aspects="Object.keys(ASPECTS)"
+                             :detail="detailUsed" :can-denoise="!!f.image && !!fam?.img2img" :fam="fam" />
+            </div>
+          </section>
+
+          <!-- Turbo ----------------------------------------------------------------------------------------------- -->
+          <section v-if="!f.edit" class="rounded-xl border bg-card" :class="turboOn ? 'border-primary' : 'border-subtle'">
+            <button class="flex w-full items-center gap-2 px-3 py-2.5 text-left text-sm font-medium" :aria-expanded="open.turbo || turboOn" @click="open.turbo = !open.turbo">
+              <Zap class="size-4" :class="turboOn ? 'text-primary-hover' : 'text-fg2'" /> <span class="flex-1">Turbo: nonstop</span>
+              <Tag v-if="turboOn" tone="primary"><LoaderCircle class="size-3 animate-spin" /> {{ turbo.made }} made</Tag>
+              <ChevronDown class="size-4 transition-transform" :class="(open.turbo || turboOn) && 'rotate-180'" />
+            </button>
+            <div v-if="open.turbo || turboOn" class="space-y-3 border-t border-stroke px-3 py-3 text-sm">
+              <!-- a run going, or the last one -->
+              <div v-if="turbo && turbo.phase !== 'idle'" class="space-y-2">
+                <div class="flex items-center gap-2">
+                  <span class="min-w-0 flex-1 font-medium" :class="turbo.phase === 'failed' ? 'text-danger-hover' : ''">{{ TURBO_PHASE[turbo.phase] || turbo.phase }}</span>
+                  <Btn v-if="turboOn && !['waiting_download', 'destroy_ready', 'stopping_instance'].includes(turbo.phase)" size="sm" variant="secondary" :loading="turboBusy" @click="stopTurbo"><Square class="size-3.5" /> Stop</Btn>
+                  <Btn v-else-if="turbo.phase === 'waiting_download'" size="sm" variant="ghost" :loading="turboBusy" title="Cancel the stop/destroy: keep the instance running" @click="stopTurbo">Keep instance</Btn>
+                </div>
+                <Bar :value="turboProgress" :indeterminate="turbo.phase === 'starting' || turbo.phase === 'tuning'" label="Turbo progress" />
+                <div class="grid grid-cols-3 gap-2 text-center">
+                  <div class="rounded-lg bg-panel py-1.5"><p class="text-base font-semibold tabular">{{ turbo.made }}</p><p class="text-[11px] text-muted">pictures</p></div>
+                  <div class="rounded-lg bg-panel py-1.5"><p class="text-base font-semibold tabular">{{ turbo.steady_per_hour || turbo.per_hour || '–' }}</p><p class="text-[11px] text-muted">per hour</p></div>
+                  <div class="rounded-lg bg-panel py-1.5"><p class="text-base font-semibold tabular">{{ turbo.phase === 'running' || turbo.phase === 'tuning' ? clock(turbo.remaining) : clock(turbo.elapsed) }}</p><p class="text-[11px] text-muted">{{ turbo.phase === 'running' || turbo.phase === 'tuning' ? 'left' : 'ran' }}</p></div>
+                </div>
+                <p class="text-[11px] text-muted">
+                  <template v-if="turbo.batch">Batch of {{ turbo.batch }} · {{ turbo.sec_per_picture }} s a picture<template v-if="Object.keys(turbo.tune || {}).length"> (measured: <template v-for="(s, b, i) in turbo.tune" :key="b">{{ i ? ', ' : '' }}{{ b }} → {{ s }} s</template>)</template> · </template>
+                  {{ turbo.steps }} steps · no previews<template v-if="turbo.highvram"> · models kept on the GPU</template><template v-if="turbo.failed_jobs"> · {{ turbo.failed_jobs }} failed</template>
+                </p>
+                <p v-if="turbo.note" class="text-xs text-fg2">{{ turbo.note }}</p>
+                <p v-if="turbo.error" class="text-xs text-danger-hover">{{ turbo.error }}</p>
+                <p v-if="turbo.after !== 'keep'" class="text-xs" :class="turbo.hub?.watching ? 'text-fg2' : 'text-warn'">
+                  Then {{ turbo.after === 'destroy' ? 'destroy' : 'stop' }} the instance.
+                  <template v-if="turbo.hub?.watching">The hub on your PC is copying pictures ({{ turbo.hub.copied }} so far) to {{ turbo.hub.dir }}.</template>
+                  <template v-else>The hub on your PC hasn't called in: start it and connect it to this instance, or the instance will only be stopped.</template>
+                </p>
+                <div v-if="turbo.recent?.length" class="grid grid-cols-6 gap-1">
+                  <img v-for="r in turbo.recent.slice(0, 6)" :key="r.filename" :src="viewUrl(r.view)" alt="" loading="lazy" class="aspect-square w-full rounded-md object-cover" />
+                </div>
+                <!-- Download now: to this device, while it runs or after -->
+                <div v-if="turbo.run && turbo.made" class="flex flex-wrap items-center gap-1.5">
+                  <Btn size="sm" :variant="turboNew ? 'secondary' : 'primary'" title="Every picture of this run made so far, as one zip" @click="downloadTurbo(false)">
+                    <Download class="size-3.5" /> Download now ({{ turbo.made }})
+                  </Btn>
+                  <Btn v-if="turboNew" size="sm" variant="primary" title="Only the pictures made since your last download from this browser" @click="downloadTurbo(true)">
+                    <Download class="size-3.5" /> Only the new ones ({{ turboNew }})
+                  </Btn>
+                  <span class="min-w-0 flex-1 text-[11px] text-muted">To this device, as a zip; the run keeps going.</span>
+                </div>
+              </div>
+              <!-- settings for the next run -->
+              <template v-if="!turboOn">
+                <div class="grid grid-cols-2 gap-2">
+                  <label class="text-xs text-fg2">Run for (minutes)<input v-model.number="f.turbo.minutes" type="number" min="1" max="1440" class="mt-1 h-8 w-full rounded-md border border-subtle bg-panel px-2 text-sm text-fg" /></label>
+                  <label class="text-xs text-fg2">Or stop after (pictures)<input v-model.number="f.turbo.max" type="number" min="0" placeholder="no limit" class="mt-1 h-8 w-full rounded-md border border-subtle bg-panel px-2 text-sm text-fg" /></label>
+                </div>
+                <label class="flex items-center justify-between gap-3"><span class="text-fg2">Then</span>
+                  <select v-model="f.turbo.after" class="h-8 max-w-[70%] rounded-md border border-subtle bg-panel px-2 text-xs">
+                    <option value="keep">Keep the instance running</option>
+                    <option value="stop">Stop the instance once my PC has every picture</option>
+                    <option value="destroy">Destroy the instance once my PC has every picture</option>
+                  </select>
+                </label>
+                <Toggle v-model="f.turbo.highvram" label="Keep models on the GPU" hint="Faster; restarts ComfyUI once if it's off." />
+                <p class="text-[11px] text-muted">Same quality as Generate: the GPU never waits for the next job, the fastest batch size is measured first, no previews. Write {red|blue} dress in the prompt for a random pick each batch; Variety's tag pools and shapes are picked each batch too. Pictures go to output/turbo/; the hub on your PC copies them as they come, and Download now gives them to this device.</p>
+                <Btn variant="primary" class="w-full" :loading="turboBusy" @click="startTurbo"><Zap class="size-4" /> Start turbo</Btn>
+              </template>
+            </div>
+          </section>
+
           <!-- Settings ----------------------------------------------------------------------------------------------- -->
           <section class="rounded-xl border border-subtle bg-card">
             <button class="flex w-full items-center gap-2 px-3 py-2.5 text-left text-sm font-medium" :aria-expanded="open.advanced" @click="open.advanced = !open.advanced">
@@ -638,9 +1155,13 @@ async function setHighvram(on) {
               </div>
               <label class="flex items-center justify-between gap-3"><span class="text-fg2">Ideate makes</span>
                 <select v-model.number="f.ideas" class="h-8 rounded-md border border-subtle bg-panel px-2 text-xs">
-                  <option v-for="n in [4, 6, 8, 12, 16]" :key="n" :value="n">{{ n }} drafts</option>
+                  <option v-for="n in [4, 6, 8, 12, 16, 24, 32, 48, 64, 100]" :key="n" :value="n">{{ n }} drafts</option>
                 </select>
               </label>
+              <label class="flex items-center justify-between gap-3"><span class="text-fg2">Pictures per job (batch)</span>
+                <input v-model.number="f.batch" type="number" min="1" :max="limits.max_batch" class="h-8 w-20 rounded-md border border-subtle bg-panel px-2 text-right text-sm tabular" aria-label="Pictures per job" />
+              </label>
+              <p class="text-[11px] text-muted">Any number of pictures can be asked for at the bottom; more than this become several jobs of this many. {{ limits.batch }} suits most GPUs; raise it on a big one (up to {{ limits.max_batch }}).</p>
               <div class="space-y-2 border-t border-stroke pt-2.5">
                 <p class="text-xs font-medium text-fg2">Upscale</p>
                 <label class="flex items-center justify-between gap-3"><span class="text-fg2">Enlarge with</span>
@@ -684,14 +1205,15 @@ async function setHighvram(on) {
           <!-- phone: the newest picture, a tap away -->
           <button v-if="tiles.length" class="relative size-10 shrink-0 overflow-hidden rounded-md border border-subtle bg-card lg:hidden" :aria-label="`Results: ${doneTiles.length}`"
                   @click="resultsEl?.scrollIntoView({ behavior: 'smooth', block: 'start' })">
-            <img v-if="doneTiles[0]" :src="doneTiles[0].url" alt="" class="size-full object-cover" />
+            <div v-if="runningLive" class="size-full bg-no-repeat" :style="runningLive" />
+            <img v-else-if="doneTiles[0]" :src="doneTiles[0].url" alt="" class="size-full object-cover" />
             <LoaderCircle v-if="waiting" class="absolute inset-0 m-auto size-4 animate-spin text-white drop-shadow" />
           </button>
-          <label class="flex items-center gap-1.5 text-xs text-fg2" title="Pictures per run">
+          <label class="flex items-center gap-1.5 text-xs text-fg2" title="Pictures per press: any number (more than a batch become several jobs)">
             <LayoutGrid class="size-4" />
-            <select v-model.number="f.count" class="h-10 rounded-md border border-subtle bg-card px-1.5 text-sm text-fg" aria-label="Pictures per run">
-              <option v-for="n in [1, 2, 3, 4, 6, 8]" :key="n" :value="n">{{ n }}</option>
-            </select>
+            <input v-model.number="f.count" type="number" min="1" :max="limits.max_count" list="serene-counts" inputmode="numeric"
+                   class="h-10 w-[4.5rem] rounded-md border border-subtle bg-card px-1.5 text-sm text-fg tabular" aria-label="Pictures per press" />
+            <datalist id="serene-counts"><option v-for="n in [1, 2, 4, 8, 16, 32, 64, 100]" :key="n" :value="n" /></datalist>
           </label>
           <Btn v-if="!f.edit" size="lg" :loading="running === 'ideate'" :title="`${f.ideas} quick drafts, each with its own seed${fam?.fast ? ', with the speed LoRA' : ''}${fam?.draft ? ' and the tiny VAE' : ''} (Ctrl+Shift+Enter)`" @click="generate('ideate')">
             <Sparkles v-if="running !== 'ideate'" class="size-4" /> Ideate
@@ -709,7 +1231,7 @@ async function setHighvram(on) {
       <div class="mb-3 flex items-center gap-2">
         <h2 class="text-sm font-medium">Results</h2>
         <span v-if="doneTiles.length" class="text-xs text-muted tabular">{{ doneTiles.length }}</span>
-        <Tag v-if="waiting" tone="primary"><LoaderCircle class="size-3 animate-spin" /> {{ waiting }} running</Tag>
+        <Tag v-if="waiting" tone="primary"><LoaderCircle class="size-3 animate-spin" /> {{ waitingPictures }} to make</Tag>
         <div class="ml-auto flex items-center gap-1">
           <Btn v-if="waiting" size="sm" variant="ghost" @click="cancelAll"><Square class="size-3.5" /> Stop all</Btn>
           <div class="flex rounded-md border border-subtle bg-card p-0.5" role="group" aria-label="Picture size">
@@ -726,16 +1248,16 @@ async function setHighvram(on) {
       </div>
 
       <ul v-else class="grid gap-2" :style="{ gridTemplateColumns: `repeat(auto-fill, minmax(min(${TILE[f.tile] || TILE.m}, 100%), 1fr))` }">
-        <li v-for="t in tiles" :key="t.key" class="group relative overflow-hidden rounded-xl border border-subtle bg-card"
+        <li v-for="t in shownTiles" :key="t.key" class="group relative overflow-hidden rounded-xl border border-subtle bg-card"
             :style="{ aspectRatio: `${t.job.width || 3} / ${t.job.height || 4}` }">
-          <!-- running -->
+          <!-- running: its own live picture (each picture of a batch its part of the preview grid) -->
           <template v-if="t.state === 'open'">
-            <img v-if="t.first && active(t.job) && previewUrl" :src="previewUrl" alt="Preview" class="absolute inset-0 size-full object-cover" />
-            <div class="absolute inset-0 flex flex-col items-center justify-center gap-2 p-3 text-xs text-fg2" :class="t.first && active(t.job) && previewUrl && 'bg-black/20'">
+            <div v-if="livePart(t)" class="absolute inset-0 bg-no-repeat" :style="livePart(t)" role="img" aria-label="Preview" />
+            <div class="absolute inset-0 flex flex-col items-center justify-center gap-2 p-3 text-xs" :class="livePart(t) ? 'bg-black/20 text-white' : 'text-fg2'">
               <LoaderCircle class="size-5 animate-spin" />
-              <span>{{ active(t.job) ? 'Making it' : 'Waiting' }}<template v-if="t.job.kind === 'upscale'"> · upscale</template><template v-else-if="t.job.kind === 'keep'"> · keep</template><template v-else-if="t.job.draft"> · draft</template></span>
+              <span>{{ active(t.job) ? (detailing ? 'Fixing faces' : 'Making it') : 'Waiting' }}<template v-if="t.job.kind === 'upscale'"> · upscale</template><template v-else-if="t.job.kind === 'keep'"> · keep</template><template v-else-if="t.job.draft"> · draft</template></span>
             </div>
-            <Bar v-if="t.first && active(t.job)" :value="progress" :indeterminate="!progress" class="absolute inset-x-2 bottom-2" label="Progress" />
+            <Bar v-if="active(t.job) && (t.first || livePart(t))" :value="progress" :indeterminate="!progress" class="absolute inset-x-2 bottom-2" label="Progress" />
             <button v-if="t.first" class="absolute right-1.5 top-1.5 rounded-md bg-black/50 p-1 text-white opacity-0 transition-opacity hover:bg-black/70 focus:opacity-100 group-hover:opacity-100" aria-label="Cancel" @click="cancel(t.job).catch((e) => app.toast(e.message, 'error'))"><X class="size-3.5" /></button>
           </template>
           <!-- failed -->
@@ -748,9 +1270,10 @@ async function setHighvram(on) {
             <button class="absolute inset-0" :aria-label="`Open result ${doneTiles.indexOf(t) + 1}`" @click="show(t)">
               <img :src="t.url" :alt="t.job.prompt || 'Result'" loading="lazy" class="size-full object-cover" />
             </button>
-            <div class="pointer-events-none absolute inset-x-0 top-0 flex gap-1 p-1.5">
+            <div class="pointer-events-none absolute inset-x-0 top-0 flex flex-wrap gap-1 p-1.5">
               <Tag v-if="t.job.draft" class="bg-black/60 text-warn backdrop-blur">draft</Tag>
               <Tag v-else-if="t.job.kind === 'upscale'" class="bg-black/60 text-white backdrop-blur">{{ t.job.width }}×{{ t.job.height }}</Tag>
+              <Tag v-if="varyLabel(t.job)" class="bg-black/60 text-white backdrop-blur">{{ varyLabel(t.job) }}</Tag>
             </div>
             <div class="absolute inset-x-0 bottom-0 flex items-center gap-1 bg-gradient-to-t from-black/70 to-transparent p-1.5 pt-6 opacity-0 transition-opacity focus-within:opacity-100 group-hover:opacity-100 max-lg:opacity-100">
               <button v-if="t.job.draft" class="flex h-7 items-center gap-1 rounded-md bg-primary px-2 text-xs font-medium text-white hover:bg-primary-hover" @click="keep(t)"><Check class="size-3.5" /> Keep</button>
@@ -761,6 +1284,9 @@ async function setHighvram(on) {
           </template>
         </li>
       </ul>
+      <div v-if="tiles.length > shown" class="mt-3 flex justify-center">
+        <Btn variant="secondary" @click="shown += SHOW_STEP">Show {{ Math.min(SHOW_STEP, tiles.length - shown) }} more of {{ tiles.length - shown }}</Btn>
+      </div>
     </section>
 
     <ModelPicker v-model:open="pickers.model" title="Pick a model" description="Checkpoints and diffusion models on this instance." :items="modelItems" :selected="f.model ? [f.model] : []"

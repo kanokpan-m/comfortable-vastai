@@ -10,6 +10,7 @@ class EventBus:
     def __init__(self):
         self._subscribers: set[asyncio.Queue] = set()
         self._last_sent: dict[str, float] = {}
+        self._pending: dict[str, tuple] = {}  # throttle key -> the newest (kind, data) held back
 
     def has_subscribers(self):
         return bool(self._subscribers)
@@ -17,14 +18,33 @@ class EventBus:
     def publish(self, kind, data, throttle_key=None, min_interval=0.0):
         """Send an event to every connected browser.
 
-        With throttle_key, events for the same key are dropped if they arrive
-        within min_interval seconds of the previous one (used for progress).
+        With throttle_key, at most one event per min_interval seconds goes out for that key (progress,
+        previews). One that comes too soon is held back, and the newest held back is sent when the interval
+        is over: the last one of a burst always arrives. Dropping it instead left the Serene screen on an
+        older preview than the newest, and a job's last progress unsent.
         """
         if throttle_key is not None:
             now = time.monotonic()
-            if now - self._last_sent.get(throttle_key, 0.0) < min_interval:
+            wait = min_interval - (now - self._last_sent.get(throttle_key, 0.0))
+            if wait > 0:
+                first = throttle_key not in self._pending
+                self._pending[throttle_key] = (kind, data)
+                if first:
+                    try:
+                        asyncio.get_running_loop().call_later(wait, self._flush, throttle_key)
+                    except RuntimeError:  # no event loop here (a test, a thread): drop it as before
+                        self._pending.pop(throttle_key, None)
                 return
             self._last_sent[throttle_key] = now
+        self._send(kind, data)
+
+    def _flush(self, key):
+        held = self._pending.pop(key, None)
+        if held:
+            self._last_sent[key] = time.monotonic()
+            self._send(*held)
+
+    def _send(self, kind, data):
         msg = f"event: {kind}\ndata: {json.dumps(data, default=str)}\n\n"
         for q in list(self._subscribers):
             if q.qsize() < 500:  # a stalled client must not grow memory forever

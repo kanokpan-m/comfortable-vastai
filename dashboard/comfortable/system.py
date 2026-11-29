@@ -115,14 +115,50 @@ async def monitor_loop(interval=2.0):
         await asyncio.sleep(interval)
 
 
-preview = {"at": 0.0, "type": "", "data": b""}  # the sampler's latest preview picture (Serene screen)
+# The sampler's latest preview picture (Serene screen), with the job (prompt id) and node it is of, so a
+# screen never shows one job's preview on another; for a batch, `grid` says how the Comfortable extension
+# laid its pictures out in the one preview (comfyui_ext: {"count", "cols", "rows"}).
+preview = {"at": 0.0, "type": "", "data": b"", "prompt_id": None, "node": None, "grid": None}
+
+
+def _grid(meta):
+    g = meta.get("comfortable_grid") if isinstance(meta, dict) else None
+    try:
+        count, cols, rows = int(g["count"]), int(g["cols"]), int(g["rows"])
+    except (TypeError, KeyError, ValueError):
+        return None
+    return {"count": count, "cols": cols, "rows": rows} if count > 1 and cols > 0 and rows > 0 and cols * rows >= count else None
 
 
 def _keep_preview(data):
-    """ComfyUI's binary frames: 4 bytes event (1 = preview picture), 4 bytes format (1 JPEG, 2 PNG), the picture."""
-    if len(data) > 8 and int.from_bytes(data[:4], "big") == 1:
-        preview.update(at=time.time(), type="image/png" if int.from_bytes(data[4:8], "big") == 2 else "image/jpeg", data=bytes(data[8:]))
-        bus.publish("preview", {"at": preview["at"]}, throttle_key="preview", min_interval=0.3)
+    """ComfyUI's binary frames start with 4 bytes of event type.
+    1, a preview picture: 4 bytes format (1 JPEG, 2 PNG), then the picture. It is of the job and node whose
+       progress message came just before it (ComfyUI sends the two in that order).
+    4, a preview with metadata (newer ComfyUIs to clients that ask; the Comfortable extension for a batch):
+       4 bytes length, that much JSON (prompt_id, node_id, image_type, comfortable_grid), then the picture."""
+    if len(data) < 9:
+        return
+    event, meta = int.from_bytes(data[:4], "big"), {}
+    if event == 1:
+        kind, body = ("image/png" if int.from_bytes(data[4:8], "big") == 2 else "image/jpeg"), data[8:]
+    elif event == 4:
+        size = int.from_bytes(data[4:8], "big")
+        try:
+            meta = json.loads(bytes(data[8:8 + size]))
+        except ValueError:
+            return
+        if not isinstance(meta, dict):
+            return
+        kind, body = str(meta.get("image_type") or "image/jpeg"), data[8 + size:]
+    else:
+        return
+    if not body:
+        return
+    running = _comfy_state["running"] if _comfy_state["running"] != "running" else None
+    node = meta.get("display_node_id") or meta.get("node_id") or (_comfy_state["progress"] or {}).get("node")
+    preview.update(at=time.time(), type=kind, data=bytes(body), prompt_id=meta.get("prompt_id") or running,
+                   node=str(node) if node is not None else None, grid=_grid(meta))
+    bus.publish("preview", {k: preview[k] for k in ("at", "prompt_id", "node", "grid")}, throttle_key="preview", min_interval=0.3)
 
 
 async def comfy_ws_loop():
@@ -159,6 +195,8 @@ async def comfy_ws_loop():
                             _comfy_state.update(running=None, progress=None)
                     elif kind == "execution_start":
                         _comfy_state.update(running=data.get("prompt_id"), progress=None, last_error=None)
+                        # the last job's preview is not this one's
+                        preview.update(data=b"", prompt_id=data.get("prompt_id"), node=None, grid=None)
                     elif kind in ("progress", "progress_state"):
                         _comfy_state["running"] = data.get("prompt_id") or _comfy_state["running"] or "running"
                         if kind == "progress":

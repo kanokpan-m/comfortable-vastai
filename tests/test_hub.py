@@ -206,3 +206,65 @@ class Http(unittest.IsolatedAsyncioTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TurboHandOff(unittest.IsolatedAsyncioTestCase):
+    """Serene's turbo mode and the hub: copy every picture of a finished run, report it, destroy only when
+    the run asked for that and every picture is here. The instance's dashboard is faked."""
+
+    async def asyncSetUp(self):
+        from types import SimpleNamespace
+        from aiohttp import ClientSession, web
+        self.turbo = {"run": "r1", "prefix": "turbo/r1", "phase": "waiting_download", "after": "stop", "made": 2}
+        self.reported, self.destroyed = [], []
+        files = {"turbo/r1/img_1.png": b"one", "turbo/r1/img_2.png": b"two"}
+
+        async def gallery(request):
+            items = [{"path": p, "size": len(b), "kind": "image"} for p, b in files.items()]
+            return web.json_response({"items": items, "total": len(items)})
+
+        async def gallery_file(request):
+            return web.Response(body=files[request.query["path"]])
+
+        async def hub_ping(request):
+            return web.json_response(self.turbo)
+
+        async def downloaded(request):
+            self.reported.append(await request.json())
+            return web.json_response(self.turbo)
+
+        app = web.Application()
+        app.add_routes([web.get("/api/gallery", gallery), web.get("/api/gallery/file", gallery_file),
+                        web.post("/api/serene/turbo/hub", hub_ping), web.post("/api/serene/turbo/downloaded", downloaded)])
+        self.server = TestServer(app)
+        await self.server.start_server()
+        self.conn = SimpleNamespace(base=str(self.server.make_url("")).rstrip("/"), inst={"id": 7})
+        self.session = ClientSession()
+        self.backup = hub.Backup(tempfile.mkdtemp())
+        self.saved = M.manage_instance
+        M.manage_instance = lambda iid, action, confirm=False: self.destroyed.append((iid, action, confirm))
+
+    async def asyncTearDown(self):
+        M.manage_instance = self.saved
+        await self.session.close()
+        await self.server.close()
+
+    async def test_copies_everything_then_reports(self):
+        await self.backup.turbo(self.session, self.conn)
+        self.assertEqual(self.reported, [{"run": "r1", "count": 2}])
+        self.assertEqual((self.backup.dir / "7" / "turbo" / "r1" / "img_2.png").read_bytes(), b"two")
+        self.assertEqual(self.destroyed, [])
+
+    async def test_destroys_only_with_every_picture_and_when_asked(self):
+        self.turbo.update(phase="destroy_ready", after="destroy")
+        await self.backup.turbo(self.session, self.conn)
+        self.assertEqual(self.destroyed, [])  # nothing copied yet
+        self.turbo["phase"] = "waiting_download"
+        await self.backup.turbo(self.session, self.conn)
+        self.turbo["phase"] = "destroy_ready"
+        self.turbo["after"] = "stop"
+        await self.backup.turbo(self.session, self.conn)
+        self.assertEqual(self.destroyed, [])  # the run didn't ask for a destroy
+        self.turbo["after"] = "destroy"
+        await self.backup.turbo(self.session, self.conn)
+        self.assertEqual(self.destroyed, [(7, "destroy", True)])

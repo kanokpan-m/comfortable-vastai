@@ -299,11 +299,17 @@ async def jobs(ids):
 
 
 async def cancel(prompt_id):
+    """Stop a job (one prompt id) or many (a list): the running one interrupted, the waiting ones dropped,
+    with one look at the queue for all of them."""
+    ids = [str(p) for p in (prompt_id if isinstance(prompt_id, (list, tuple)) else [prompt_id]) if p]
     _, queue = await comfy("GET", "/queue")
-    if prompt_id in {q[1] for q in (queue or {}).get("queue_running") or []}:
-        await comfy("POST", "/interrupt", json={"prompt_id": prompt_id})
-    else:
-        await comfy("POST", "/queue", json={"delete": [prompt_id]})
+    running = {q[1] for q in (queue or {}).get("queue_running") or []}
+    for pid in ids:
+        if pid in running:
+            await comfy("POST", "/interrupt", json={"prompt_id": pid})
+    waiting = [p for p in ids if p not in running]
+    if waiting:
+        await comfy("POST", "/queue", json={"delete": waiting})
     return {"cancelled": prompt_id}
 
 
