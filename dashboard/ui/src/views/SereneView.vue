@@ -1,9 +1,9 @@
 <script setup>
-import { computed, onMounted, reactive, ref, shallowRef, watch } from 'vue'
+import { computed, onMounted, onUnmounted, reactive, ref, shallowRef, watch } from 'vue'
 import { onKeyStroke } from '@vueuse/core'
 import {
   Feather, ImagePlus, X, Plus, ChevronDown, LoaderCircle, Square, Download, Layers, SlidersHorizontal, CircleAlert, Shuffle,
-  Brush, Spline, Images, PencilLine, GraduationCap, Gauge, Trash2, Eye, Sparkles, Maximize2, Check, LayoutGrid, ChevronRight,
+  Brush, Spline, Images, PencilLine, GraduationCap, Gauge, Trash2, Eye, Sparkles, Maximize2, Check, LayoutGrid, ChevronRight, Zap,
 } from '@lucide/vue'
 import { api } from '../lib/api'
 import { go } from '../lib/route'
@@ -47,12 +47,13 @@ const blank = () => ({
   loras: [], vae: '', steps: null, cfg: null, sampler: '', scheduler: '', seed: 0, randomSeed: true,
   image: '', mask: '', denoise: 0.6, controls: [], references: [], referenceStrength: 0.8, replace: false,
   ideas: 6, upscaler: '', upscaleDenoise: 0.35, tile: 'm', v: 2, groupsOff: [], negGroupsOff: [],
+  turbo: { minutes: 60, max: null, after: 'keep', highvram: true },
 })
 const saved = (() => { try { return JSON.parse(localStorage.getItem(KEY) || '{}') } catch { return {} } })()
 if (saved.v !== 2) saved.replace = false // pressing Generate again now queues more instead of replacing
 const f = reactive({ ...blank(), ...saved, v: 2 })
 watch(f, () => { try { localStorage.setItem(KEY, JSON.stringify(f)) } catch { /* private mode */ } }, { deep: true })
-const open = reactive({ negative: false, tools: !!(f.image || f.controls.length || f.references.length), advanced: false })
+const open = reactive({ negative: false, tools: !!(f.image || f.controls.length || f.references.length), advanced: false, turbo: false })
 const previews = reactive({}) // input name -> object URL of what was just uploaded
 
 const models = computed(() => opts.value?.models || [])
@@ -427,6 +428,51 @@ const tileMenu = (t) => [
   { label: 'Save', icon: Download, onSelect: () => Object.assign(document.createElement('a'), { href: t.url, download: t.file.filename }).click() },
 ].filter(Boolean)
 
+// ---- turbo: nonstop generation on the instance (turbo.py) --------------------------------------------------------
+const turbo = ref(null)
+const turboBusy = ref(false)
+const TURBO_ACTIVE = ['starting', 'tuning', 'running', 'draining', 'waiting_download', 'destroy_ready', 'stopping_instance']
+const turboOn = computed(() => TURBO_ACTIVE.includes(turbo.value?.phase))
+const TURBO_PHASE = {
+  starting: 'Starting', tuning: 'Finding the fastest batch size', running: 'Generating', draining: 'Finishing the last jobs',
+  waiting_download: 'Waiting for your PC to copy every picture', destroy_ready: 'Your PC has every picture: the hub destroys the instance',
+  stopping_instance: 'Stopping the instance', done: 'Finished', stopped: 'Stopped', failed: 'Failed',
+}
+async function pollTurbo() { try { turbo.value = await api.get('serene/turbo') } catch { /* dashboard restarting */ } }
+let turboTimer = null
+onMounted(() => { pollTurbo(); turboTimer = setInterval(pollTurbo, 3000) })
+onUnmounted(() => clearInterval(turboTimer))
+const clock = (s) => {
+  s = Math.max(0, Math.round(s || 0))
+  const h = Math.floor(s / 3600)
+  const m = Math.floor((s % 3600) / 60)
+  return h ? `${h}:${String(m).padStart(2, '0')}:${String(s % 60).padStart(2, '0')}` : `${m}:${String(s % 60).padStart(2, '0')}`
+}
+const turboProgress = computed(() => {
+  const t = turbo.value
+  if (!t?.started) return 0
+  if (t.max_pictures) return Math.min(100, (100 * t.made) / t.max_pictures)
+  return Math.min(100, (100 * t.elapsed) / (t.minutes * 60))
+})
+async function startTurbo() {
+  if (problems.value.length) return app.toast(problems.value[0], 'error')
+  const t = f.turbo
+  if (t.after === 'destroy' && !confirm(`After ${t.minutes} minutes${t.max ? ` or ${t.max} pictures` : ''}, and once the hub on your PC has copied every picture, this instance is destroyed: its disk (models, outputs) is deleted for good. If the hub doesn't report within 30 minutes, it's only stopped. Start?`)) return
+  turboBusy.value = true
+  try {
+    const { source, ...req } = request()
+    turbo.value = await api.post('serene/turbo/start', { req, minutes: Number(t.minutes) || 60, max_pictures: Number(t.max) || 0, after: t.after, highvram: !!t.highvram })
+  } catch (e) {
+    app.toast('Turbo not started', 'error', e.message)
+  } finally {
+    turboBusy.value = false
+  }
+}
+async function stopTurbo() {
+  turboBusy.value = true
+  try { turbo.value = await api.post('serene/turbo/stop') } catch (e) { app.toast(e.message, 'error') } finally { turboBusy.value = false }
+}
+
 // ---- instance speed (speedup.py) --------------------------------------------------------------------------------
 const speed = ref(null)
 const speedBusy = ref(false)
@@ -686,6 +732,62 @@ async function setHighvram(on) {
                   <p v-if="fam.reference === 'qwen21' && f.references.length" class="mt-1 text-xs text-muted">Say in the prompt what to take from each: “the woman from picture 1 wearing the jacket from picture 2”.</p>
                 </template>
               </div>
+            </div>
+          </section>
+
+          <!-- Turbo ----------------------------------------------------------------------------------------------- -->
+          <section v-if="!f.edit" class="rounded-xl border bg-card" :class="turboOn ? 'border-primary' : 'border-subtle'">
+            <button class="flex w-full items-center gap-2 px-3 py-2.5 text-left text-sm font-medium" :aria-expanded="open.turbo || turboOn" @click="open.turbo = !open.turbo">
+              <Zap class="size-4" :class="turboOn ? 'text-primary-hover' : 'text-fg2'" /> <span class="flex-1">Turbo: nonstop</span>
+              <Tag v-if="turboOn" tone="primary"><LoaderCircle class="size-3 animate-spin" /> {{ turbo.made }} made</Tag>
+              <ChevronDown class="size-4 transition-transform" :class="(open.turbo || turboOn) && 'rotate-180'" />
+            </button>
+            <div v-if="open.turbo || turboOn" class="space-y-3 border-t border-stroke px-3 py-3 text-sm">
+              <!-- a run going, or the last one -->
+              <div v-if="turbo && turbo.phase !== 'idle'" class="space-y-2">
+                <div class="flex items-center gap-2">
+                  <span class="min-w-0 flex-1 font-medium" :class="turbo.phase === 'failed' ? 'text-danger-hover' : ''">{{ TURBO_PHASE[turbo.phase] || turbo.phase }}</span>
+                  <Btn v-if="turboOn && !['waiting_download', 'destroy_ready', 'stopping_instance'].includes(turbo.phase)" size="sm" variant="secondary" :loading="turboBusy" @click="stopTurbo"><Square class="size-3.5" /> Stop</Btn>
+                  <Btn v-else-if="turbo.phase === 'waiting_download'" size="sm" variant="ghost" :loading="turboBusy" title="Cancel the stop/destroy: keep the instance running" @click="stopTurbo">Keep instance</Btn>
+                </div>
+                <Bar :value="turboProgress" :indeterminate="turbo.phase === 'starting' || turbo.phase === 'tuning'" label="Turbo progress" />
+                <div class="grid grid-cols-3 gap-2 text-center">
+                  <div class="rounded-lg bg-panel py-1.5"><p class="text-base font-semibold tabular">{{ turbo.made }}</p><p class="text-[11px] text-muted">pictures</p></div>
+                  <div class="rounded-lg bg-panel py-1.5"><p class="text-base font-semibold tabular">{{ turbo.steady_per_hour || turbo.per_hour || '–' }}</p><p class="text-[11px] text-muted">per hour</p></div>
+                  <div class="rounded-lg bg-panel py-1.5"><p class="text-base font-semibold tabular">{{ turbo.phase === 'running' || turbo.phase === 'tuning' ? clock(turbo.remaining) : clock(turbo.elapsed) }}</p><p class="text-[11px] text-muted">{{ turbo.phase === 'running' || turbo.phase === 'tuning' ? 'left' : 'ran' }}</p></div>
+                </div>
+                <p class="text-[11px] text-muted">
+                  <template v-if="turbo.batch">Batch of {{ turbo.batch }} · {{ turbo.sec_per_picture }} s a picture<template v-if="Object.keys(turbo.tune || {}).length"> (measured: <template v-for="(s, b, i) in turbo.tune" :key="b">{{ i ? ', ' : '' }}{{ b }} → {{ s }} s</template>)</template> · </template>
+                  {{ turbo.steps }} steps · no previews<template v-if="turbo.highvram"> · models kept on the GPU</template><template v-if="turbo.failed_jobs"> · {{ turbo.failed_jobs }} failed</template>
+                </p>
+                <p v-if="turbo.note" class="text-xs text-fg2">{{ turbo.note }}</p>
+                <p v-if="turbo.error" class="text-xs text-danger-hover">{{ turbo.error }}</p>
+                <p v-if="turbo.after !== 'keep'" class="text-xs" :class="turbo.hub?.watching ? 'text-fg2' : 'text-warn'">
+                  Then {{ turbo.after === 'destroy' ? 'destroy' : 'stop' }} the instance.
+                  <template v-if="turbo.hub?.watching">The hub on your PC is copying pictures ({{ turbo.hub.copied }} so far) to {{ turbo.hub.dir }}.</template>
+                  <template v-else>The hub on your PC hasn't called in: start it and connect it to this instance, or the instance will only be stopped.</template>
+                </p>
+                <div v-if="turbo.recent?.length" class="grid grid-cols-6 gap-1">
+                  <img v-for="r in turbo.recent.slice(0, 6)" :key="r.filename" :src="viewUrl(r.view)" alt="" loading="lazy" class="aspect-square w-full rounded-md object-cover" />
+                </div>
+              </div>
+              <!-- settings for the next run -->
+              <template v-if="!turboOn">
+                <div class="grid grid-cols-2 gap-2">
+                  <label class="text-xs text-fg2">Run for (minutes)<input v-model.number="f.turbo.minutes" type="number" min="1" max="1440" class="mt-1 h-8 w-full rounded-md border border-subtle bg-panel px-2 text-sm text-fg" /></label>
+                  <label class="text-xs text-fg2">Or stop after (pictures)<input v-model.number="f.turbo.max" type="number" min="0" placeholder="no limit" class="mt-1 h-8 w-full rounded-md border border-subtle bg-panel px-2 text-sm text-fg" /></label>
+                </div>
+                <label class="flex items-center justify-between gap-3"><span class="text-fg2">Then</span>
+                  <select v-model="f.turbo.after" class="h-8 max-w-[70%] rounded-md border border-subtle bg-panel px-2 text-xs">
+                    <option value="keep">Keep the instance running</option>
+                    <option value="stop">Stop the instance once my PC has every picture</option>
+                    <option value="destroy">Destroy the instance once my PC has every picture</option>
+                  </select>
+                </label>
+                <Toggle v-model="f.turbo.highvram" label="Keep models on the GPU" hint="Faster; restarts ComfyUI once if it's off." />
+                <p class="text-[11px] text-muted">Same quality as Generate: the GPU never waits for the next job, the fastest batch size is measured first, no previews. Write {red|blue} dress in the prompt for a random pick each batch. Pictures go to output/turbo/; the hub on your PC copies them as they come.</p>
+                <Btn variant="primary" class="w-full" :loading="turboBusy" @click="startTurbo"><Zap class="size-4" /> Start turbo</Btn>
+              </template>
             </div>
           </section>
 

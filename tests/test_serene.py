@@ -404,3 +404,117 @@ class PromptTagTests(unittest.TestCase):
             self.pt.lora_tags("sub/veera.ckpt")
         with self.assertRaises(FileNotFoundError):
             self.pt.lora_tags("nope.safetensors")
+
+
+class TurboTests(unittest.TestCase):
+    """Turbo mode (turbo.py) against a fake ComfyUI: batch timing, limits, the hub's hand-off."""
+
+    def setUp(self):
+        from unittest import mock
+        from comfortable import create, system, turbo
+        self.turbo, self.mock = turbo, mock
+        self.jobs, self.n = {}, 0
+
+        def per_batch_ms(b):  # bigger batches are cheaper per picture, with less to gain each time
+            return 1000 * (0.5 + 0.8 * b)
+
+        async def comfy(method, path, **kw):
+            if path == "/prompt":
+                self.n += 1
+                pid = f"p{self.n}"
+                g = kw["json"]["prompt"]
+                b = g["latent"]["inputs"]["batch_size"]
+                self.assertEqual(kw["json"]["extra_data"]["preview_method"], "none")
+                self.prefixes.add(g["save"]["inputs"]["filename_prefix"])
+                imgs = [{"filename": f"img_{self.n}_{i}.png", "subfolder": "turbo/x", "type": "output"} for i in range(b)]
+                self.jobs[pid] = {"status": {"status_str": "success", "messages": [
+                    ["execution_start", {"timestamp": 0}], ["execution_success", {"timestamp": per_batch_ms(b)}]]},
+                    "outputs": {"save": {"images": imgs}}}
+                return 200, {"prompt_id": pid}
+            if path == "/queue":
+                return 200, {"queue_running": [], "queue_pending": []}
+            if path.startswith("/history/"):
+                pid = path.split("/")[-1]
+                return 200, {pid: self.jobs[pid]}
+            return 200, {}
+
+        def build(req, have=None):
+            from comfortable.serene import Graph
+            g = Graph()
+            g.add("latent", "EmptyLatentImage", batch_size=req["count"], width=1024, height=1024)
+            g.add("save", "SaveImage", filename_prefix="serene/sdxl")
+            g["pos"] = {"class_type": "CLIPTextEncode", "inputs": {"text": req.get("prompt")}}
+            self.prompts.append(req.get("prompt"))
+            return g, {"family": "sdxl", "seed": 1, "steps": 25}
+
+        async def gpus():
+            return [{"mem_total": 24 * 2 ** 30}]
+
+        self.prompts, self.prefixes = [], set()
+        self.patches = [mock.patch.object(create, "comfy", comfy), mock.patch.object(create, "object_info", mock.AsyncMock(return_value={})),
+                        mock.patch.object(turbo.serene, "build", build), mock.patch.object(turbo.serene, "check_nodes", lambda g, i: []),
+                        mock.patch.object(system, "gpus", gpus)]
+        for p in self.patches:
+            p.start()
+
+    def tearDown(self):
+        for p in self.patches:
+            p.stop()
+        self.turbo._state.clear()
+        self.turbo._state["phase"] = "idle"
+
+    def run_turbo(self, **kw):
+        async def go():
+            await self.turbo.start({"model": "m.safetensors", "prompt": "1girl, {red|blue} dress"}, highvram=False, **kw)
+            await asyncio.wait_for(self.turbo._task, 60)
+            return self.turbo.status()
+        return asyncio.run(go())
+
+    def test_measures_batches_and_stops_at_the_picture_limit(self):
+        s = self.run_turbo(max_pictures=40)
+        self.assertEqual(s["phase"], "done")
+        self.assertEqual(s["made"], 40)
+        self.assertEqual(s["batch"], 8)  # the fastest per picture in the fake
+        self.assertEqual(set(s["tune"]), {"1", "2", "4", "8"})
+        self.assertEqual(self.prefixes, {f"turbo/{s['run']}/img"})
+        self.assertTrue(all(p in ("1girl, red dress", "1girl, blue dress") for p in self.prompts[1:]))  # [0]: start()'s check
+        self.assertFalse(self.turbo.active())
+
+    def test_vary_picks_one_per_choice(self):
+        import random
+        rng = random.Random(3)
+        out = {self.turbo.vary(r"a {x|y|z} b {only} \{p|q}", rng) for _ in range(50)}
+        self.assertEqual({o.split()[1] for o in out}, {"x", "y", "z"})
+        self.assertTrue(all("{only}" in o and r"\{p|q}" in o for o in out))  # escaped: left alone
+
+    def test_stop_and_destroy_need_a_vast_instance(self):
+        with self.mock.patch.object(self.turbo.config, "VAST_CONTAINER_ID", ""):
+            with self.assertRaises(ValueError):
+                asyncio.run(self.turbo.start({"model": "m"}, after="destroy"))
+
+    def test_waits_for_the_hub_then_stops(self):
+        t = self.turbo
+        stopped = []
+
+        async def stop_instance():
+            stopped.append(1)
+
+        async def go():
+            with self.mock.patch.object(t.config, "VAST_CONTAINER_ID", "C.1"), self.mock.patch.object(t.config, "VAST_API_KEY", "k"), \
+                    self.mock.patch.object(t.autostop, "stop_instance", stop_instance):
+                await t.start({"model": "m", "prompt": "x"}, max_pictures=4, after="stop", highvram=False)
+                for _ in range(200):
+                    if t._state["phase"] == "waiting_download":
+                        break
+                    await asyncio.sleep(0.1)
+                self.assertEqual(t._state["phase"], "waiting_download")
+                self.assertTrue(t.active())
+                with self.assertRaises(ValueError):
+                    t.downloaded({"run": "someone-else", "count": 99})
+                t.downloaded({"run": t._state["run"], "count": 3})  # not all yet
+                self.assertFalse(t._state["downloaded"])
+                t.downloaded({"run": t._state["run"], "count": t._state["made"]})
+                await asyncio.wait_for(t._task, 30)
+        asyncio.run(go())
+        self.assertEqual(stopped, [1])
+        self.assertEqual(t._state["phase"], "done")

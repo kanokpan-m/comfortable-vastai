@@ -4,7 +4,7 @@ import asyncio
 
 from aiohttp import web
 
-from . import bundles, create, prompt_tags, serene, speedup, system, trainer
+from . import bundles, create, prompt_tags, serene, speedup, system, trainer, turbo
 from .api import _body, file_response, ok
 
 routes = web.RouteTableDef()
@@ -63,6 +63,36 @@ async def serene_tags(request):
 async def serene_lora_tags(request):
     """The tags a LoRA was trained with, from its file: ?name=<file under models/loras>."""
     return ok(prompt_tags.lora_tags(request.query.get("name", "")))
+
+
+@routes.get("/api/serene/turbo")
+async def serene_turbo(request):
+    return ok(turbo.status())
+
+
+@routes.post("/api/serene/turbo/start")
+async def serene_turbo_start(request):
+    """{req: a Serene request, minutes, max_pictures (0: no limit), after: keep|stop|destroy, highvram}"""
+    b = await _body(request)
+    return ok(await turbo.start(b.get("req") or {}, b.get("minutes", 60), b.get("max_pictures", 0),
+                                b.get("after", "keep"), b.get("highvram", True)))
+
+
+@routes.post("/api/serene/turbo/stop")
+async def serene_turbo_stop(request):
+    return ok(await turbo.stop())
+
+
+@routes.post("/api/serene/turbo/hub")
+async def serene_turbo_hub(request):
+    """The hub on the PC calling in: {dir, copied}. Answers with the run's state."""
+    return ok(turbo.hub_ping(await _body(request)))
+
+
+@routes.post("/api/serene/turbo/downloaded")
+async def serene_turbo_downloaded(request):
+    """The hub has every picture of run `run`: {run, count}."""
+    return ok(turbo.downloaded(await _body(request)))
 
 
 @routes.get("/api/serene/speed")

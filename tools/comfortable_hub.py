@@ -338,12 +338,43 @@ class Backup:
         self._count()
         return len(new)
 
+    async def turbo(self, client, conn):
+        """Serene's turbo mode: tells a run that this hub copies its pictures; when a finished run waits for
+        them, copies them all and reports; destroys the instance only when the run was set to and every
+        picture of it is here (the dashboard asks for that with phase destroy_ready)."""
+        src = self.source_key(conn)
+        async with client.post(f"{conn.base}/api/serene/turbo/hub", json={"dir": str(self.dir / src), "copied": self.state["count"]},
+                               timeout=aiohttp.ClientTimeout(total=30)) as r:
+            if r.status != 200:
+                return  # a dashboard without turbo
+            t = json.loads(await r.read())
+        run, phase = t.get("run"), t.get("phase")
+        if not run or phase not in ("waiting_download", "destroy_ready"):
+            return
+        prefix = f"{src}/{t.get('prefix') or 'turbo/' + run}/"
+        if phase == "waiting_download":
+            while await self.sync_once(client, conn):
+                pass
+            have = sum(1 for k in self.manifest if k.startswith(prefix))
+            async with client.post(f"{conn.base}/api/serene/turbo/downloaded", json={"run": run, "count": have},
+                                   timeout=aiohttp.ClientTimeout(total=30)) as r:
+                await r.read()
+            print(f"Turbo {run}: {have} of {t.get('made')} pictures copied to {self.dir / src}")
+        elif phase == "destroy_ready" and conn.inst and t.get("after") == "destroy":
+            have = sum(1 for k in self.manifest if k.startswith(prefix))
+            if have < int(t.get("made") or 0):
+                return
+            iid = conn.inst["id"]
+            print(f"Turbo {run}: all {have} pictures are in {self.dir / src}; destroying instance {iid} as the run asked")
+            await asyncio.to_thread(M.manage_instance, iid, "destroy", True)
+
     async def loop(self, app):
         while True:
             conn = M.STATE.get("conn")
             if conn and conn.alive() and conn.kind != "ssh":
                 try:
                     await self.sync_once(app["client"], conn)
+                    await self.turbo(app["client"], conn)
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:  # instance busy or gone: try again next round

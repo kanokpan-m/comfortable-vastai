@@ -6,7 +6,9 @@ sd-scripts included), no upload coming in to the dashboard (a training bundle, p
 no file transfer over SSH (scp, sftp, rsync, rclone, wget, curl, aria2c, the Hugging Face
 CLI), and GPU load under 10%. An upload or an SCP copy keeps the GPU idle, so before
 these were counted an instance could stop halfway through receiving a training bundle
-(2026-11-27, a 242 MB bundle over a slow line). Five minutes before
+(2026-11-27, a 242 MB bundle over a slow line). Pictures going out count too: the hub on the
+PC copies the gallery file by file over plain GETs, and a 3.5 GB turbo run took longer than the
+idle limit, so the instance stopped halfway through the copy (2026-11-29). Five minutes before
 stopping it warns everywhere (dashboard banner, ComfyUI toast via the extension,
 Discord) and "Keep running" postpones it. If output backup is configured it
 backs up first. Stopping uses Vast's API with the instance's own key, so the
@@ -26,6 +28,12 @@ from .util import log
 WARN_BEFORE = 5 * 60
 _state = {"idle_since": time.time(), "warned": False, "stopping": False, "snoozed_until": 0.0, "busy": []}
 _uploads = {"open": 0}
+_sends = {"open": 0, "last": 0.0}
+# The gallery's file and zip routes: the hub and the browser copy outputs through them. A FileResponse
+# is still sending after the handler returns, and the hub asks for one file after another, so a send
+# keeps the instance busy for SEND_GRACE seconds after its handler ends.
+SENDS = ("/api/gallery/file", "/api/gallery/zip")
+SEND_GRACE = 120
 # Programs that move files in or out: while one runs, someone is filling or emptying the disk.
 TRANSFERS = {"scp", "sftp-server", "rsync", "rclone", "wget", "curl", "aria2c", "hf", "huggingface-cli", "git-lfs"}
 UPLOAD_METHODS = {"POST", "PUT", "PATCH"}
@@ -34,15 +42,22 @@ UPLOAD_METHODS = {"POST", "PUT", "PATCH"}
 @web.middleware
 async def track_uploads(request, handler):
     """Counts requests whose body is still arriving or being stored (a training bundle,
-    pictures): from the moment the handler starts until it answers."""
+    pictures): from the moment the handler starts until it answers. Also notes gallery
+    files going out (see SENDS)."""
     big = request.method in UPLOAD_METHODS and (request.content_length is None or request.content_length > 1 << 20)
+    send = request.method == "GET" and request.path in SENDS
     if big:
         _uploads["open"] += 1
+    if send:
+        _sends["open"] += 1
     try:
         return await handler(request)
     finally:
         if big:
             _uploads["open"] -= 1
+        if send:
+            _sends["open"] -= 1
+            _sends["last"] = time.time()
 
 
 def transfers(proc="/proc"):
@@ -115,8 +130,13 @@ def busy_reasons(snap, downloads, proc="/proc"):
         why.append("benchmark")
     if training():
         why.append("training")
+    from . import turbo  # here: turbo stops the instance through this module
+    if turbo.active():
+        why.append("turbo")
     if _uploads["open"] > 0:
         why.append("upload")
+    if _sends["open"] > 0 or time.time() - _sends["last"] < SEND_GRACE:
+        why.append("copying outputs")
     moving = transfers(proc)
     if moving:
         why.append("transfer: " + ", ".join(moving))

@@ -118,6 +118,26 @@ class Uploads(unittest.TestCase):
 
         asyncio.run(go())
 
+    def test_gallery_files_going_out_count_for_a_while(self):
+        async def send(request):
+            return web.Response(body=b"png")
+
+        async def go():
+            app = web.Application(middlewares=[autostop.track_uploads])
+            app.router.add_get("/api/gallery/file", send)
+            app.router.add_get("/api/gallery", send)
+            autostop._sends.update(open=0, last=0.0)
+            async with TestClient(TestServer(app)) as client:
+                await client.get("/api/gallery")  # the listing alone isn't a copy
+                self.assertEqual(autostop.busy_reasons(IDLE, Downloads(), fake_proc([])), [])
+                await client.get("/api/gallery/file", params={"path": "turbo/x/img_00001_.png"})
+            self.assertEqual(autostop._sends["open"], 0)
+            self.assertIn("copying outputs", autostop.busy_reasons(IDLE, Downloads(), fake_proc([])))
+            autostop._sends["last"] -= autostop.SEND_GRACE + 1  # the hub went quiet
+            self.assertEqual(autostop.busy_reasons(IDLE, Downloads(), fake_proc([])), [])
+
+        asyncio.run(go())
+
 
 if __name__ == "__main__":
     unittest.main()
