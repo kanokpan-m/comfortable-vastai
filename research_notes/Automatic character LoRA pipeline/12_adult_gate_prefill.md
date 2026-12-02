@@ -72,10 +72,10 @@ viewed (section 5).
 | 29 | Wisp (Wisp, 508) | Moren's adopted daughter and Max's little sister, refers to herself with the child's pronoun หนู (DF6E8060DF7FA25A @W3342); trivia calls her a little kid rapper (X90319). | Child in all 11. | all. No portrait: 50804. | **exclude** |
 | 30 | Liliana (Liliana, 510) | Made by the gods at the world's beginning; the oldest being in Athanor (F82299F1DDCFF4B5 @W3717; 0B9092ED92D5EFDF @W180). | Base adult; several skins youthful. | 51008 Springtime Breeze (sailor school uniform), 51002 Idol, 51004 Natsu Matsuri, 51009 WaVe: Oscillator, 51015 Coven Grocery, 51006 Racer. | **adult-candidate** (with those skins blocked) |
 | 31 | Roxie (Roxie, 514) | Raised by family friends of an adventurer clan, dreams of adventuring with her prince charming (1CE62A51715A1AD3 @W452); helped by Moren since childhood (CDDEBAB66240E5B4 @W3084). No age. | Teen-like faces in all 9. | all youthful (51403 Maid Cafe, 51405 Gingy Skater). | **unclear** |
-| 32 | Annette (Annette, 519) | Trainee mage from the magic school (35B6C2B25AECCC35 @W818); the mayor calls her เด็กสาว 'girl' and she is a little girl mage (298EAED795D87A4D @W638); still returns to the academy to study (X61439); admires Sephera from the school library (0386BF1DB7F9C4DC @W55). | Youthful in all 13. | 51907 Karakura First High School (Bleach school uniform). | **exclude** |
+| 32 | Annette (Annette, 519) | Trainee mage from the magic school (35B6C2B25AECCC35 @W818); the mayor calls her เด็กสาว 'girl' and the narrator calls her สาวน้อยนักเวท 'young girl mage' (298EAED795D87A4D @W638); no age given; still returns to the academy to study (X61439); admires Sephera from the school library (0386BF1DB7F9C4DC @W55). | Youthful in all 13. | 51907 Karakura First High School (Bleach school uniform). | **exclude** |
 | 33 | Veres (Veres, 520) | Orphanage until 13, then Quillen's testing ground (148840A2C48D3EA6 @W322; A5E3DFFAF43A4798 @W2502); still a เด็กสาว 'girl' at her blood ritual (71F5A95D55027ED8 @W1753); later Quillen's new secretary (944D811983D08B89 @W2268) and the disciple he raised from childhood to adulthood (E0359247DCA8E781 @W3358). | Adult in nearly all 17. | mild: 52015 Cheerleader Captain. | **adult-candidate** |
 | 34 | Capheny (Capheny, 524) | Back from studies in Mildar six months ago; after escaping Veres she is "still too young" (ยังเด็ก) to understand politics (32C05D26EB54D142 @W778); a later story speaks of "the Videl family's girl" (เด็กหญิง) next to Capheny (4237744F3C019885 @W1009). | Young woman in the base look; many skins youthful. | 52401 Maid Cafe, 52402 Idol, 52412 Joyous Rendezvous, 52415 Bugcats Assembly. | **unclear** |
-| 35 | Ishar (Ishar, 526) | Ages 10, 11 and 15 (kidnapped), then leaves for the magic school (61AAC848FA169CFE @W1484); a high-school student (X91430); "little Ishar" when Veres visits (944D811983D08B89 @W2268). | Young or teen in 52600 to 52609. | all. The portraits of 52610 to 52612 are Sephera's (section 4). | **exclude** |
+| 35 | Ishar (Ishar, 526) | Ages 10, 11 and 15 (kidnapped), then leaves for the magic school (61AAC848FA169CFE @W1484); another story calls her a 13-year-old girl (เด็กหญิงวัย 13) kidnapped on the way to school (944D811983D08B89); a high-school student (X91430); "little Ishar" when Veres visits (944D811983D08B89 @W2268). | Young or teen in 52600 to 52609. | all. The portraits of 52610 to 52612 are Sephera's (section 4). | **exclude** |
 | 36 | Sephera (Sephera, 527) | Youngest Lorenzo family mage at 13 (3D6D59273B5108CD @W931); the Letor story starts 13 years ago with both not yet of age and ends decades later with her a leading mage (4820A840B33F67CE @W1110); has students of her own (CB802639F3FFD74E @W3055). | Adult in all 13. | mild: 52703 Idol. | **adult-candidate** |
 | 37 | Qi (Qi, 528) | Trained in the family fist art from childhood for over ten years; set out after her father's death (05EBA7279E02D366 @W95); now head of the dojo (6F328DC83E50FD91 @W1702); her father once planned a tournament to find her a husband (8B02E237FBFF3A32 @W2138); when Lu Bu lifts her by the collar she calls it an adult bullying a child (0BD67AA8D70A56B0 @W185). | Base a young adult. | 52809 Milim Nava (Tensura; drawn as a little girl), 52810 Annie Leonhart (Attack on Titan; a teenager there, own knowledge), 52803 Flash Fist, 52804 Master Qilin youthful. | **unclear** |
 | 38 | Keera (Keera, 531) | Half-elf girl (เด็กหญิง) taken in by Sephera, who calls her "little one"; now an ordinary student at Carano (A2FAADB36ABD3A6E @W2460; A28E2155A6802F0D @W2452; 753870B26495563D @W1816). | Teen-like in most. | 53102 Carano Scholar and 53104 Springtime Breeze (school uniforms), 53107 Nezuko Kamado (Demon Slayer, about 12 to 14). | **exclude** |
@@ -163,7 +163,7 @@ from skins allowed here.
 
 | Claim | Verdict | Evidence |
 |---|---|---|
-| The Thai game text holds hero lore with age statements | partly | Biographies exist for 48 heroes (WorldConcept). Numeric ages are all childhood milestones (Violet 10/17 @W2964, Veres 13 @W322, Ishar 10/11/15 @W1484, Yena 5/10/15 @W2077, Sephera 13 @W931, Sinestrea 12 @W1742, Aoi 7 @W2373, Alice 5 @W2783, Astrid under 18 @W2693). No present-day ages. |
+| The Thai game text holds hero lore with age statements | partly | Biographies exist for 48 heroes (WorldConcept). Numeric ages are all childhood milestones (Violet 10/17 @W2964, Veres 13 @W322, Ishar 10/11/15 @W1484 and 13 in 944D811983D08B89, Yena 5/10/15 @W2077, Sephera 13 @W931, Sinestrea 12 @W1742, Aoi 7 @W2373, Alice 5 @W2783, Astrid under 18 @W2693). No present-day ages. |
 | Entries are `<16 hex>_## = <text>` run together without newlines | partly | The pattern split works (3830 / 151086 entries), but each entry ends in a bare CR, so line numbers can be cited. |
 | languageMap_Xls.txt holds hero lore | partly | Only one-line trivia (e.g. X91430, X90319, X85150) and shop/skill text; no biographies. |
 | Splash-art folders match stage.json, one portrait per skin | partly | All 49 names match; 566 of 580 skins have a portrait; 8 extra folders; Ishar 52610 to 52612 show Sephera. |
@@ -192,6 +192,45 @@ from skins allowed here.
    allow only after a closer look? Krixi, Qi and Capheny also have clearly childlike or school skins.
 5. Astrid: excluded because her own story puts her under 18; keep excluded unless an official present-day adult
    age turns up.
+
+## 9. Evidence in plain words, re-checked 2026-12-03
+
+For a reader who does not know the lore. The entries cited here were read again in the game's Thai text, and Erin's
+line on HoKStats. "Art" repeats the portrait review in section 2; this time only one portrait per blocked hero was
+looked at. No hero has a stated present-day age, so "strong" means the text and the art agree, not that a number exists.
+
+### Excluded (12)
+
+| Hero | Who she is | Evidence | Art | Strength |
+|---|---|---|---|---|
+| Alice | Youngest servant the Temple of Light ever had | Temple staff dote on her like a daughter; "child's innocence"; เจ้าหญิงน้อย 'little princess'; เด็กสาวร่างเล็ก 'small girl' (CB6613ADD9794DA7) | Child in every skin | strong |
+| Wisp | Inventor Moren's adopted daughter, Max's little sister | Calls herself หนู, a child's "I" (DF6E8060DF7FA25A); หนูน้อยแรปเปอร์ 'little kid rapper' (X90319) | Child in all 11 | strong |
+| Ishar | Official's daughter with a pet monster, Furball | เด็กหญิงวัย 13 'a girl of 13', taken on her way to school (944D811983D08B89); 10, 11 and 15 in her biography (61AAC848FA169CFE); has a high school (X91430) | Young or teen | strong |
+| Aya | Squirrel spirit who became a singer | ไอดอลตัวน้อย 'little idol' (4B8EFF826D238757); calls herself หนู and Krixi "big sister" (05C2A78F8B5780AB) | Childlike in all 8 | strong |
+| Keera | Half-elf orphan rescued by Sephera | เด็กหญิง 'little girl' when rescued, now an ordinary student at Carano (A2FAADB36ABD3A6E); Sephera calls her หนูน้อย 'little one' (A28E2155A6802F0D) and "this child" (753870B26495563D) | Teen-like in most | strong |
+| Teeri | Adopted girl recruited to the temple by Lauriel | Calls herself หนู and is called สาวน้อย 'young girl' (6F2AB33B68F0E443); เจ้าตัวแสบ 'little rascal', trainee priest (0DD6E8016BD134D9). Against: she grew up normally and has a temple job (CB06507810456C6F) | Childlike or teen in all 8 | fairly strong |
+| Bonnie | Orphan who builds machines from scrap | "Queen of the children" in the orphanage; leads the children's escape from forced labour (A305C897615A7EC8). No age | Child or teen in all 6 | fairly strong |
+| Helen | Born of the World Tree, raised by Payna | "Little Helen" rides on Payna's back and says หนู (BF8EC58DD41F1D8B); Payna is her guardian (A3EE51B21FD365A2). Against: the "little" scene is in the past | Youthful to childlike, except 18400 and 18402 (probably Payna) | fairly strong |
+| Annette | Trainee wind mage posted to Seasoul | สาวน้อยนักเวท from the narrator and เด็กสาว 'girl' from the mayor; the school can recall her (298EAED795D87A4D); still goes back to study (X61439). No age | Youthful in all 13, not childlike in the base portrait | medium |
+| Aoi | Ninja whose mother was abducted | เด็กสาว 'girl'; 7 at the abduction, has trained since (9D316E403AD7028C); Airi looks after her (19E55E00E22F51BF). No present age | Teen-like | medium |
+| Astrid | Heir of House Rose, knight of Thane | Not yet 18 when she swore loyalty to Thane; he sees a เด็กสาว 'girl' (B36FA757312155C6). Against: later "more grown-up" (5A1418957335B7A9) | Adult in all 12 | weaker: one past age |
+| Erin | Runaway elf princess | Fled just before her coming-of-age ceremony (Honor of Kings lore, HoKStats mirror). Nothing about age in the Thai text (0B3C2A68593FAB3E) | Adult-looking base, two youthful skins | weaker: one mirrored line |
+
+### Unclear (9)
+
+These are not findings that the hero is a minor. They are heroes the text does not settle.
+
+| Hero | Points to young | Points to adult |
+|---|---|---|
+| Dyadia | Nothing found | "Young woman" looking for a soulmate; childhood is a memory; adult-looking portrait |
+| Krixi | About half the skins look teen-like; school uniforms; one childlike skin | Army leader at the queen's side who "grew up" (B45AADB76616A4FC) |
+| Qi | Says "an adult bullying a child" when Lu Bu lifts her, probably a figure of speech (0BD67AA8D70A56B0); 52809 is drawn as a little girl | Trained for about ten years, ran and closed the dojo (05EBA7279E02D366); father wanted to find her a husband (8B02E237FBFF3A32) |
+| Dolia | Big-eyed, youthful faces | Takes the form of a หญิงสาว 'young woman' and lives alone (C327FE0E7742AE25) |
+| Rouie | Wakes as a เด็กหญิง 'little girl'; youngest priest | Same entry later calls her หญิงสาว 'young woman' (7231D420F288A692) |
+| Yena | 15 when she first sees Murad, then only "a few years" pass (1A60F8EDB91CA0DF); called one of "two children" (AFD3F354A35E611C) | Adult in all 15 skins |
+| Sinestrea | 12 when her family is killed (719801C6FCD52C4E), then "only a few years" on the run (BD9206D60CCDFD42) | Adult-looking in most skins |
+| Capheny | "Still too young" to understand politics (32C05D26EB54D142); probably the "Videl family's girl" (4237744F3C019885) | Finished her studies and works on a weapons project |
+| Roxie | Raised by family friends, only now setting out (1CE62A51715A1AD3); teen-like faces in all 9 | Nothing found |
 
 ## Sources
 
