@@ -46,6 +46,13 @@ DEFAULTS = {
     "krea2": {"steps": 1500, "rank": 16, "learning_rate": 1e-4, "resolution": 1024,
               "hint": "Krea 2 Turbo is distilled: train on Krea 2 Raw / base when you have it."},
 }
+# The character LoRA pipeline's run (rig2lora's instance/train_all.py, Krixi run 1's settings), offered on the Train
+# screen for training bundles. The pin is sent only when the chosen checkpoint is `model`.
+PIPELINE = {"model": "amanatsuIllustrious_v11.safetensors",
+            "model_sha256": "0842c2a1d8b8982d042169a8646fe675c4be7ff3374d5b32c775beda71ded935",
+            "views": 20, "rank": 32, "alpha": 16, "network_args": {"conv_dim": 16, "conv_alpha": 8}, "learning_rate": 2e-4,
+            "batch_size": 4, "optimizer": "AdamW8bit", "lr_scheduler": "cosine", "lr_warmup": 0.05, "max_token_length": 225,
+            "save_every": 250, "ema": {"sigma_rel": 0.2}, "loss": "min_snr"}
 # What a run may set on the Train LoRA node; everything else keeps the node's own default.
 TRAIN_KEYS = ("batch_size", "grad_accumulation_steps", "steps", "learning_rate", "rank", "optimizer", "loss_function", "seed",
               "training_dtype", "lora_dtype", "quantized_backward", "algorithm", "gradient_checkpointing", "checkpoint_depth",

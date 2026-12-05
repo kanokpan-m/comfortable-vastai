@@ -250,6 +250,14 @@ changes it:
 
 ### Upload
 
+On the Train screen: **Upload a bundle (.zip)** under *Bundles from the LoRA pipeline*. The name comes from the
+file (`aoi-aov-mine.zip` or `aoi-aov-mine-approved.zip` -> `aoi-aov-mine`). **Train** on a bundle starts it with
+the pipeline's settings (`trainer.PIPELINE`, the same as rig2lora's `instance/train_all.py`): 20 views per
+picture, rank 32 / alpha 16, conv 16 / 8, lr 2e-4, batch 4, AdamW8bit, cosine, 5% warm-up, 225 tokens, a
+checkpoint every 250 steps, post-hoc EMA 0.2, min-SNR. The checkpoint is pinned by SHA256 only when it is the
+pipeline's (`amanatsuIllustrious_v11.safetensors`). A finished run's **Card** button opens the LoRA's card
+(thumbnail and default prompt). From a script:
+
 ```bash
 curl --data-binary @yue-v4.zip -H "Content-Type: application/zip" http://<dashboard>/api/train/bundles/yue-v4
 curl -F file=@yue-v4.zip http://<dashboard>/api/train/bundles/yue-v4
@@ -320,6 +328,25 @@ line), sampled with Euler a. A prompt with `--s 0` is reserved: never sampled on
 available to the `sample` command by its index (notes §6). With `sample_every` the others are sampled
 every N steps into the run's `sample/` folder.
 
+## Auto-tag
+
+A Train-screen dataset can be captioned by the WD tagger (`autotag.py`, `lib/wd_tagger.py`): SmilingWolf's
+`wd-eva02-large-tagger-v3` (another v3 model with `TAGGER_REPO`). It runs on the CPU with ONNX Runtime in an
+environment of its own (`lib/tagger-setup.sh` into `/workspace/.comfortable/tagger`, about half a minute the first
+time), so it never takes the GPU from a generation or a training; the model (about 1.2 GB) is downloaded once into
+`/workspace/.comfortable/tagger-models`. Pictures are prepared as in the model's own demo (onto white, padded to a
+square, 448 px, BGR).
+
+- Each caption is written as its picture is tagged: `trigger, tag, tag, ...`, best first, underscores as spaces
+  (kaomoji kept). Modes: `replace` (the trigger word and the tags), `add` (tags the caption lacks go after it),
+  `empty` (only empty captions).
+- Threshold 0.35 for general tags; character tags (names of existing characters) only with `characters`, at
+  0.85. Rating tags are never written. `leave_out` tags are never written.
+- The screen lists every tag with the number of pictures that have it; a click takes it out of every caption
+  (`/tags/remove`) and adds it to *Never write these*. What is always true of the character (hair and eye colour,
+  a fixed outfit piece) belongs to the trigger word; what changes from picture to picture stays in the captions.
+- One tagging job at a time for the whole dashboard; a stopped job keeps the captions it wrote.
+
 ## Run control
 
 | Route | What |
@@ -339,14 +366,18 @@ waiting before its run control started.
 
 | Route | What |
 |---|---|
-| `GET /api/train` | Datasets, bundles, runs (open ones brought up to date), defaults |
+| `GET /api/train` | Datasets, bundles, runs (open ones brought up to date), defaults, the pipeline's run settings (`pipeline`) |
 | `GET /api/train/bundles`, `POST /api/train/bundles/<name>`, `GET/DELETE /api/train/bundles/<name>` | Training bundles |
 | `POST /api/train/run` | Start a run (options above) |
 | `GET /api/train/runs/<id>`, `POST .../command`, `GET .../files/<path>`, `POST .../cancel`, `POST .../forget` | A run |
 | `POST /api/train/datasets`, `POST /api/train/datasets/<name>/pictures`, `PUT .../caption`, `POST .../delete`, `DELETE .../<name>` | Dashboard datasets (pictures sized on upload, flattened onto white) |
+| `POST /api/train/datasets/<name>/autotag`, `GET .../autotag`, `POST .../autotag/stop` | Auto-tag: `{mode, trigger, leave_out, threshold, characters, character_threshold, files}`; GET for progress (`done`, `total`, `note`, `failed`) |
+| `POST /api/train/datasets/<name>/tags/remove` | `{"tags": [...]}` out of every caption |
 
 ## How this was checked
 
+- `tests/test_autotag.py` (offline): caption modes, tag removal, a whole tagging job with a stand-in
+  tagger, and the worker's picture preparation and tag picking. Not yet run against the real model.
 - `tests/test_kohya.py` (offline, in CI): the option whitelist, commands, dataset files, caption
   rules, bundles (byte-for-byte storage, hash, retries, refusals, tar and zip), run states from
   `status.json`, the EMA command, pins, v-prediction and the installer's pin.

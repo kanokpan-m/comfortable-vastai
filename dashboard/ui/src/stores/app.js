@@ -19,6 +19,7 @@ export const useApp = defineStore('app', {
     comfy: { connected: false },
     library: [],
     bundles: [],
+    loraCards: {},       // card id -> a LoRA's thumbnail and default prompt (lib/loraCards.js)
     models: {},          // category -> files
     modelsLoaded: false,
     toasts: [],
@@ -73,6 +74,7 @@ export const useApp = defineStore('app', {
         for (const t of this.boot.downloads || []) this.downloads[t.id] = t
         await Promise.all([this.loadLibrary(), this.loadBundles()])
         this.ready = true
+        this.loadLoraCards()
         api.get('health/host').then((h) => { this.health = h.result; this.healthRunning = h.running }).catch(() => {})
         api.get('autostop').then((a) => (this.autostop = a)).catch(() => {})
         this.checkUpdate()
@@ -120,6 +122,7 @@ export const useApp = defineStore('app', {
       on('comfy', (c) => { this.comfy = c })
       on('library', () => { this.loadLibrary(); this.refreshCatalog() })
       on('bundles', () => { this.loadBundles(); this.refreshCatalog() })
+      on('lora-cards', () => this.loadLoraCards())
       on('models', () => { this.loadModels(); this.refreshCatalog() })
       on('settings', (s) => { this.boot.settings = s })
       on('outputs', () => { this.galleryTick++ })
@@ -134,6 +137,7 @@ export const useApp = defineStore('app', {
       on('data', (d) => {
         if (d.collections.includes('library')) this.loadLibrary()
         if (d.collections.includes('bundles')) this.loadBundles()
+        if (d.collections.includes('lora_cards')) this.loadLoraCards()
         if (d.collections.includes('settings')) api.get('settings').then((s) => (this.boot.settings = s))
         if (d.collections.some((c) => c.startsWith('catalog_') || c === 'meta')) this.refreshCatalog()
       })
@@ -147,6 +151,8 @@ export const useApp = defineStore('app', {
       clearTimeout(catalogTimer)
       catalogTimer = setTimeout(() => this.loadCatalog().catch(() => {}), 800)
     },
+    /** Never in the way: without it the LoRAs just have no cards. */
+    async loadLoraCards() { try { this.loraCards = await api.get('lora-cards') } catch { /* an instance with an older dashboard */ } },
     async loadBundles() { this.bundles = await api.get('bundles') },
     async checkUpdate(force = false) {
       try { this.update = await api.get('update', force ? { force: 1 } : {}) } catch { /* offline */ }

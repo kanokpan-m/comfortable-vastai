@@ -1,11 +1,12 @@
-"""Routes of the Serene screen (serene.py) and the LoRA trainer (trainer.py, kohya.py, bundles.py). Uploads,
+"""Routes of the Serene screen (serene.py) and the LoRA trainer (trainer.py, kohya.py, bundles.py, autotag.py). Uploads,
 job states, cancel and file views are the Create screen's (/api/create/upload, /jobs, /cancel, /view)."""
 import asyncio
 
 from aiohttp import web
 
-from . import bundles, create, gallery, picture_settings, prompt_tags, serene, speedup, system, trainer, turbo
+from . import autotag, bundles, create, gallery, lora_cards, picture_settings, prompt_tags, serene, speedup, system, trainer, turbo
 from .api import _body, file_response, ok
+from .events import bus
 
 routes = web.RouteTableDef()
 
@@ -69,6 +70,70 @@ async def serene_tags(request):
 async def serene_lora_tags(request):
     """The tags a LoRA was trained with, from its file: ?name=<file under models/loras>."""
     return ok(prompt_tags.lora_tags(request.query.get("name", "")))
+
+
+@routes.get("/api/lora-cards")
+async def cards(request):
+    """Every LoRA card (lora_cards.py) by its id; `picture` is when its picture was set, 0 without one."""
+    return ok(await asyncio.to_thread(lora_cards.listing, request.app["store"]))
+
+
+@routes.get("/api/lora-cards/picture")
+async def card_picture(request):
+    """A card's picture: ?name=<LoRA file>. ?v=<card.picture> lets browsers keep it."""
+    data = await asyncio.to_thread(lora_cards.picture, request.app["store"], request.query.get("name", ""))
+    keep = "private, max-age=31536000, immutable" if request.query.get("v") else "no-cache"
+    return web.Response(body=data, content_type="image/webp", headers={"Cache-Control": keep})
+
+
+@routes.get("/api/lora-cards/starter")
+async def card_starter(request):
+    """A first prompt for a LoRA from its training tags, to edit: ?name=<file under models/loras>."""
+    tags = await asyncio.to_thread(prompt_tags.lora_tags, request.query.get("name", ""))
+    return ok({"prompt": lora_cards.starter(tags["tags"])})
+
+
+async def _save_card(request, name, changes, picture=None):
+    card = await asyncio.to_thread(lora_cards.save, request.app["store"], name, changes, picture)
+    bus.publish("lora-cards", {"changed": [card["id"]]})
+    return ok(lora_cards.public(card))
+
+
+@routes.put("/api/lora-cards")
+async def card_save(request):
+    """{name, prompt?, negative?, strength?, title?, mature?} and, for its picture, one of view (a result),
+    path (a gallery picture) or picture: "" (take it off). Fields left out stay as they are."""
+    b = await _body(request)
+    picture = None
+    if b.get("view"):
+        _, picture = await create.view(b["view"])
+    elif b.get("path"):
+        picture = await asyncio.to_thread(gallery.file_path(str(b["path"])).read_bytes)
+    elif b.get("picture") == "":
+        picture = b""
+    return await _save_card(request, b.get("name"), b, picture)
+
+
+@routes.post("/api/lora-cards/picture")
+async def card_upload(request):
+    """A picture from this device: ?name=<LoRA file>, the picture as multipart field 'file'."""
+    reader = await request.multipart()
+    field = await reader.next()
+    while field is not None and field.name != "file":
+        field = await reader.next()
+    if field is None:
+        raise ValueError("Send the picture as a multipart field named 'file'")
+    data = bytes(await field.read())
+    if not data or len(data) > 64 << 20:
+        raise ValueError("That file is empty or too big to be a picture")
+    return await _save_card(request, request.query.get("name"), {}, data)
+
+
+@routes.delete("/api/lora-cards/{id}")
+async def card_delete(request):
+    await asyncio.to_thread(request.app["store"].delete, lora_cards.COLLECTION, request.match_info["id"])
+    bus.publish("lora-cards", {"deleted": [request.match_info["id"]]})
+    return ok()
 
 
 @routes.get("/api/serene/turbo")
@@ -155,7 +220,7 @@ async def serene_speed_apply(request):
 @routes.get("/api/train")
 async def train_home(request):
     return ok({"datasets": trainer.datasets(), "bundles": trainer.bundle_list(), "runs": await trainer.runs(),
-               "defaults": trainer.defaults()})
+               "defaults": trainer.defaults(), "pipeline": trainer.PIPELINE})
 
 
 async def _receive(request, dest, limit):
@@ -248,6 +313,29 @@ async def train_caption(request):
     if b.get("all"):
         return ok(trainer.caption_all(request.match_info["name"], b.get("caption"), b.get("mode") or "prefix"))
     return ok(trainer.set_caption(request.match_info["name"], b.get("file"), b.get("caption")))
+
+
+@routes.get("/api/train/datasets/{name}/autotag")
+async def train_autotag_status(request):
+    return ok(autotag.status(request.match_info["name"]))
+
+
+@routes.post("/api/train/datasets/{name}/autotag")
+async def train_autotag(request):
+    """Tag the pictures with the WD tagger and write the captions (autotag.py): {mode: replace | add | empty, trigger,
+    leave_out, threshold, characters, character_threshold, files}. Runs in the background; GET for progress."""
+    return ok(await autotag.start(request.match_info["name"], await _body(request)))
+
+
+@routes.post("/api/train/datasets/{name}/autotag/stop")
+async def train_autotag_stop(request):
+    return ok(await autotag.stop())
+
+
+@routes.post("/api/train/datasets/{name}/tags/remove")
+async def train_tags_remove(request):
+    """{"tags": [...]} taken out of every caption."""
+    return ok(autotag.remove_tags(request.match_info["name"], (await _body(request)).get("tags")))
 
 
 @routes.post("/api/train/datasets/{name}/delete")

@@ -2,7 +2,7 @@
 import { computed } from 'vue'
 import { DialogRoot, DialogPortal, DialogOverlay, DialogContent, DialogTitle } from 'reka-ui'
 import { onKeyStroke } from '@vueuse/core'
-import { X, ChevronLeft, ChevronRight, Download, Check, Maximize2, ImagePlus, PencilLine, Images, RotateCcw, Copy } from '@lucide/vue'
+import { X, ChevronLeft, ChevronRight, Download, Check, Maximize2, ImagePlus, PencilLine, Images, RotateCcw, Copy, Layers } from '@lucide/vue'
 import { useApp } from '../stores/app'
 import Btn from './ui/Btn.vue'
 import Tag from './ui/Tag.vue'
@@ -15,7 +15,7 @@ const props = defineProps({
   canReference: Boolean,
   canEdit: Boolean,
 })
-const emit = defineEmits(['keep', 'upscale', 'use', 'settings'])
+const emit = defineEmits(['keep', 'upscale', 'use', 'settings', 'look'])
 const app = useApp()
 const open = computed({ get: () => index.value >= 0, set: (v) => { if (!v) index.value = -1 } })
 const it = computed(() => props.items[index.value])
@@ -58,6 +58,9 @@ const KIND = { ideate: 'idea', keep: 'kept', upscale: 'upscaled', generate: '' }
             <Btn v-if="canEdit" size="sm" @click="emit('use', it, 'edit')"><PencilLine class="size-3.5" /> Edit this</Btn>
             <Btn v-if="canReference" size="sm" @click="emit('use', it, 'reference')"><Images class="size-3.5" /> Use as reference</Btn>
             <Btn size="sm" @click="emit('settings', it)"><RotateCcw class="size-3.5" /> Use its settings</Btn>
+            <Btn v-for="l in job.req?.loras || []" :key="l.name" size="sm" class="col-span-2" title="Its thumbnail, and the prompt put in when you add it" @click="emit('look', it, l)">
+              <Layers class="size-3.5 shrink-0" /> <span class="truncate">Make this {{ short(l.name) }}'s look</span>
+            </Btn>
             <Btn size="sm" as="a" :href="it.url" :download="it.file?.filename"><Download class="size-3.5" /> Save</Btn>
           </div>
           <p v-if="job.draft" class="mt-2 text-[11px] text-muted">A draft is decoded quickly and not saved. Keep makes the same picture again, properly decoded, and saves it.</p>

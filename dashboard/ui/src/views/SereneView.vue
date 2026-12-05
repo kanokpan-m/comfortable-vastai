@@ -22,6 +22,8 @@ import ModelThumb from '../components/ModelThumb.vue'
 import ModelPicker from '../components/ModelPicker.vue'
 import SereneViewer from '../components/SereneViewer.vue'
 import PromptBox from '../components/PromptBox.vue'
+import LoraCardDialog from '../components/LoraCardDialog.vue'
+import { cardOf, cardPicture, isIn, putIn, shared, takeOut } from '../lib/loraCards'
 import { effectivePrompt, parseTagList, promptText, splitTags, tagKey } from '../lib/prompt'
 
 // One screen for every image model: settings on the left, pictures on the right. Pick a model, type,
@@ -119,22 +121,58 @@ const modelItems = computed(() => models.value.map((m) => {
     group: families.value[m.family]?.label || 'Other models (choose the type after picking)' }
 }))
 const pickedItem = computed(() => (f.model ? modelItems.value.find((i) => i.name === f.model) : null))
+const card = (name) => cardOf(app.loraCards, name) // a LoRA's thumbnail and default prompt
 const loraItems = computed(() => (opts.value?.loras || []).filter((n) => n !== fam.value?.fast_lora && !String(n).endsWith(`/${fam.value?.fast_lora}`)).map((name) => {
   const item = lib(name)
   const base = item?.base_model || ''
   const b = famOfBase(base)
-  return { name, title: item?.name || short(name), sub: base || short(name), category: 'loras', item, base, words: item?.trigger_words || [],
+  const c = card(name)
+  return { name, title: item?.name || short(name), sub: base || short(name), category: 'loras', item, base, picture: cardPicture(c), mature: !!c?.mature, words: item?.trigger_words || [],
     fits: b && familyId.value ? b === familyId.value : null }
 }))
 const pickers = reactive({ model: false, lora: false })
 const lorasOn = computed(() => f.loras.filter((l) => l.on !== false).length)
 function toggleLora(l) {
   const i = f.loras.findIndex((x) => x.name === l.name)
-  if (i >= 0) return f.loras.splice(i, 1)
-  f.loras.push({ name: l.name, strength: 0.8, title: l.title, on: true, tags: true })
+  if (i >= 0) return removeLora(i)
+  const c = card(l.name)
+  f.loras.push({ name: l.name, strength: c?.strength ?? 0.8, title: l.title, on: true, tags: true })
+  if (c?.prompt) return useDefault(f.loras[f.loras.length - 1])
   const missing = (l.words || []).filter((w) => !f.prompt.includes(w))
   if (missing.length) f.prompt = `${missing.join(', ')}${f.prompt ? `, ${f.prompt}` : ''}`
 }
+/** Puts a LoRA's default prompt in (and its negative when yours is empty), and remembers what was put in. */
+function useDefault(l) {
+  const c = card(l.name)
+  if (!c?.prompt) return
+  const r = putIn(takeOut(f.prompt, l.added), c.prompt)
+  Object.assign(l, { added: r.added })
+  f.prompt = r.prompt
+  if (c.negative && !f.negative.trim()) {
+    f.negative = c.negative
+    l.addedNegative = c.negative
+  }
+}
+/** Takes a LoRA off, with the default prompt it brought (text changed by hand stays). */
+function removeLora(i) {
+  const [l] = f.loras.splice(i, 1)
+  const left = takeOut(f.prompt, l.added)
+  if (left !== f.prompt) {
+    f.prompt = left
+    for (const o of f.loras) if (o.added) f.prompt = putIn(f.prompt, shared(l.added, card(o.name)?.prompt)).prompt // 1girl, solo: theirs too
+  }
+  if (l.addedNegative && f.negative === l.addedNegative) f.negative = ''
+}
+// the dialog for a LoRA's thumbnail and default prompt: from its row, or from a result to copy its look from
+const look = reactive({ open: false, lora: null, from: null })
+const editLook = (l) => Object.assign(look, { open: true, lora: { name: l.name, title: l.title }, from: null })
+function lookFrom(t, l) {
+  viewing.value = -1
+  const r = t.job.req || {}
+  Object.assign(look, { open: true, lora: { name: l.name, title: lib(l.name)?.name || short(l.name) },
+    from: { prompt: r.source?.prompt ?? r.prompt, negative: r.source?.negative ?? '', strength: l.strength, picture: t } })
+}
+const lookCurrent = computed(() => ({ prompt: f.prompt, negative: f.negative, strength: f.loras.find((l) => l.name === look.lora?.name)?.strength }))
 
 // ---- tags: the Danbooru list for autocomplete, and each LoRA's own tags ---------------------------------------
 // A LoRA's own tags are the words it was trained on that Danbooru does not know (its trigger and concept
@@ -404,7 +442,7 @@ async function generate(kind = 'generate') {
 // with Shift it ideates. Not while a picker, the mask painter or the viewer is open.
 onKeyStroke('Enter', (e) => {
   if (!(e.ctrlKey || e.metaKey) || e.altKey || e.repeat) return
-  if (pickers.model || pickers.lora || painter.value || viewing.value >= 0 || !opts.value || running.value) return
+  if (pickers.model || pickers.lora || look.open || painter.value || viewing.value >= 0 || !opts.value || running.value) return
   e.preventDefault()
   generate(e.shiftKey && !f.edit ? 'ideate' : 'generate')
 })
@@ -644,6 +682,7 @@ const tileMenu = (t) => [
   opts.value?.edit_model && { label: 'Edit this', icon: PencilLine, onSelect: () => use(t, 'edit') },
   fam.value?.reference && { label: 'Use as reference', icon: Images, onSelect: () => use(t, 'reference') },
   { label: 'Use its settings and seed', icon: Shuffle, onSelect: () => useSettings(t) },
+  ...(t.job.draft ? [] : t.job.req?.loras || []).map((l) => ({ label: `Make this ${lib(l.name)?.name || short(l.name)}'s look`, icon: Layers, onSelect: () => lookFrom(t, l) })),
   { label: 'Save', icon: Download, onSelect: () => Object.assign(document.createElement('a'), { href: t.url, download: t.file.filename }).click() },
 ].filter(Boolean)
 
@@ -904,7 +943,7 @@ async function setHighvram(on) {
             </div>
             <ul v-if="f.loras.length" class="space-y-1.5">
               <li v-for="(l, i) in f.loras" :key="l.name" class="flex gap-2.5 rounded-xl border border-subtle bg-card p-1.5 transition-opacity">
-                <ModelThumb :src="lib(l.name)?.preview" :mature="lib(l.name)?.preview_mature" category="loras" :alt="l.title" :item="lib(l.name) || { name: l.title }"
+                <ModelThumb :src="cardPicture(card(l.name)) || lib(l.name)?.preview" :mature="cardPicture(card(l.name)) ? card(l.name).mature : lib(l.name)?.preview_mature" category="loras" :alt="l.title" :item="lib(l.name) || { name: l.title }"
                             :width="120" small class="aspect-[4/5] w-11 shrink-0 overflow-hidden rounded-lg transition" :class="l.on === false && 'opacity-40 grayscale'" />
                 <div class="min-w-0 flex-1">
                   <div class="flex items-start gap-1.5">
@@ -914,12 +953,21 @@ async function setHighvram(on) {
                             class="relative mt-0.5 h-4 w-7 shrink-0 rounded-full transition-colors" :class="l.on === false ? 'bg-selected' : 'bg-primary'" @click="l.on = l.on === false">
                       <span class="absolute top-0.5 size-3 rounded-full bg-white shadow transition-[left]" :class="l.on === false ? 'left-0.5' : 'left-[14px]'" />
                     </button>
-                    <button class="rounded p-0.5 text-fg2 hover:bg-hover hover:text-fg" :aria-label="`Remove ${l.title}`" @click="f.loras.splice(i, 1)"><X class="size-3.5" /></button>
+                    <button class="rounded p-0.5 text-fg2 hover:bg-hover hover:text-fg" :aria-label="`Remove ${l.title}`" @click="removeLora(i)"><X class="size-3.5" /></button>
                   </div>
                   <label class="mt-1 flex items-center gap-2 text-[11px] text-fg2" :class="l.on === false && 'opacity-50'">
                     <input v-model.number="l.strength" type="range" min="-1" max="2" step="0.05" class="min-w-0 flex-1 accent-[var(--primary)]" :aria-label="`${l.title} strength`" />
                     <input v-model.number="l.strength" type="number" step="0.05" class="h-6 w-14 rounded border border-subtle bg-panel px-1 text-right tabular" aria-label="Strength" />
                   </label>
+                  <div class="mt-1.5 flex flex-wrap items-center gap-1">
+                    <button v-if="card(l.name)?.prompt" class="flex h-5 items-center gap-1 rounded-md bg-primary-soft px-1.5 text-[11px] font-medium text-primary-hover disabled:bg-selected disabled:text-muted"
+                            :disabled="isIn(f.prompt, card(l.name).prompt)" :title="card(l.name).prompt" @click="useDefault(l)">
+                      <Check v-if="isIn(f.prompt, card(l.name).prompt)" class="size-3" /> {{ isIn(f.prompt, card(l.name).prompt) ? 'Default prompt in' : 'Put default prompt in' }}
+                    </button>
+                    <button class="flex h-5 items-center gap-1 rounded-md border border-subtle px-1.5 text-[11px] text-fg2 hover:text-fg" @click="editLook(l)">
+                      <PencilLine class="size-3" /> {{ card(l.name) ? 'Thumbnail and prompt' : 'Set thumbnail and prompt' }}
+                    </button>
+                  </div>
                   <div v-if="loraTags[i]?.tags.length" class="mt-1.5 flex flex-wrap items-center gap-1">
                     <button role="switch" :aria-checked="loraTags[i].on" :aria-label="`${l.title} tags in the prompt`" :disabled="l.on === false"
                             :title="l.on === false ? 'The LoRA is off, so its tags are left out too.' : l.tags === false ? 'Tags off: left out of the prompt. Click to use them.' : 'Tags on. Click to leave them out of the prompt.'"
@@ -1295,8 +1343,9 @@ async function setHighvram(on) {
                  :items="loraItems" :selected="f.loras.map((l) => l.name)" multiple empty="No LoRA installed on this instance." @toggle="toggleLora">
       <template #empty><a class="text-primary underline" href="#/suggested">Find some in Suggested</a></template>
     </ModelPicker>
+    <LoraCardDialog v-model:open="look.open" :lora="look.lora" :from="look.from" :current="look.from ? null : lookCurrent" :results="doneTiles" />
     <MaskPainter v-model:open="painter" :src="f.image ? src(f.image) : ''" @done="maskDone" />
     <SereneViewer v-model:index="viewing" :items="doneTiles" :can-upscale="!!(doneTiles[viewing] && tileFam(doneTiles[viewing])?.img2img)"
-                  :can-reference="!!fam?.reference" :can-edit="!!opts?.edit_model" @keep="keep" @upscale="upscale" @use="use" @settings="useSettings" />
+                  :can-reference="!!fam?.reference" :can-edit="!!opts?.edit_model" @keep="keep" @upscale="upscale" @use="use" @settings="useSettings" @look="lookFrom" />
   </div>
 </template>

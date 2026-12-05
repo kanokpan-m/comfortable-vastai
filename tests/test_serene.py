@@ -406,6 +406,65 @@ class PromptTagTests(unittest.TestCase):
             self.pt.lora_tags("nope.safetensors")
 
 
+class LoraCardTests(unittest.TestCase):
+    """A LoRA's thumbnail and default prompt (lora_cards.py)."""
+
+    def setUp(self):
+        from comfortable import lora_cards, store
+        self.lc = lora_cards
+        self.store = store.Store(os.path.join(tempfile.mkdtemp(), "cards.db"))
+
+    def png(self, size=(832, 1216), color=(200, 30, 30)):
+        from PIL import Image
+        buf = io.BytesIO()
+        Image.new("RGB", size, color).save(buf, "PNG")
+        return buf.getvalue()
+
+    def test_a_card_is_found_by_file_name_in_any_folder_and_by_its_ema(self):
+        self.lc.save(self.store, "aov/Aoi-aov-v1.safetensors", {"prompt": " 1girl, aoi ", "strength": "0.65"})
+        for name in ("aoi-aov-v1.safetensors", "other/AOI-aov-v1.safetensors", "aoi-aov-v1-ema.safetensors"):
+            self.assertEqual(self.lc.find(self.store, name)["prompt"], "1girl, aoi")
+        self.assertIsNone(self.lc.find(self.store, "aoi-aov-v2.safetensors"))
+        self.assertEqual(self.lc.listing(self.store)["aoi-aov-v1"]["strength"], 0.65)
+
+    def test_saving_one_field_keeps_the_rest_and_an_ema_card_starts_as_a_copy(self):
+        self.lc.save(self.store, "a.safetensors", {"prompt": "p", "negative": "n", "strength": 0.7}, self.png())
+        self.lc.save(self.store, "a.safetensors", {"strength": 0.9})
+        card = self.lc.find(self.store, "a.safetensors")
+        self.assertEqual((card["prompt"], card["negative"], card["strength"]), ("p", "n", 0.9))
+        self.assertTrue(card["picture"])
+        self.lc.save(self.store, "a-ema.safetensors", {"strength": 1})
+        self.assertEqual(self.lc.find(self.store, "a-ema.safetensors")["prompt"], "p")
+        self.assertEqual(self.lc.find(self.store, "a.safetensors")["strength"], 0.9)
+
+    def test_the_picture_is_a_small_webp_kept_out_of_the_list_and_can_be_taken_off(self):
+        from PIL import Image
+        self.lc.save(self.store, "a.safetensors", {}, self.png())
+        with Image.open(io.BytesIO(self.lc.picture(self.store, "a-ema.safetensors"))) as im:
+            self.assertEqual((im.format, im.size), ("WEBP", self.lc.PICTURE_SIZE))
+        listed = self.lc.listing(self.store)["a"]["picture"]
+        self.assertTrue(listed and isinstance(listed, int))
+        self.lc.save(self.store, "a.safetensors", {}, b"")
+        self.assertEqual(self.lc.listing(self.store)["a"]["picture"], 0)
+        with self.assertRaises(FileNotFoundError):
+            self.lc.picture(self.store, "a.safetensors")
+
+    def test_bad_values_are_refused_and_change_nothing(self):
+        self.lc.save(self.store, "a.safetensors", {"prompt": "p"})
+        for changes, pic in (({"strength": 9}, None), ({"strength": "nan"}, None), ({"prompt": "x" * 5000}, None), ({}, b"not a picture")):
+            with self.assertRaises(ValueError):
+                self.lc.save(self.store, "a.safetensors", changes, pic)
+        with self.assertRaises(ValueError):
+            self.lc.save(self.store, "", {"prompt": "p"})
+        self.assertEqual(self.lc.find(self.store, "a.safetensors")["prompt"], "p")
+
+    def test_starter_prompt_leaves_out_what_only_describes_the_dataset(self):
+        out = self.lc.starter([["3d", 203], ["simple background", 203], ["1girl", 201], ["solo", 201], ["aoi_hair", 163],
+                               ["blonde hair", 163], ["grey background", 107], ["full body", 90], ["from behind", 36]])
+        self.assertEqual(out, "1girl, solo, aoi_hair, blonde hair, cowboy shot, looking at viewer")
+        self.assertEqual(self.lc.starter([]), "")
+
+
 class TurboTests(unittest.TestCase):
     """Turbo mode (turbo.py) against a fake ComfyUI: batch timing, limits, the hub's hand-off."""
 
