@@ -7,7 +7,7 @@ import {
   ScanFace, ImageUp, Tags, Dices, Undo2,
 } from '@lucide/vue'
 import { api } from '../lib/api'
-import { go } from '../lib/route'
+import { go, route } from '../lib/route'
 import { useApp } from '../stores/app'
 import { OPEN, useJobs, uploadPicture, viewUrl, inputUrl } from '../lib/jobs'
 import TagPresets from '../components/TagPresets.vue'
@@ -290,6 +290,13 @@ async function addControl(file) {
   f.controls.push({ image: name, model: list.find((n) => /union|control/i.test(n)) || list[0] || '', preprocessor: 'canny', strength: fam.value?.control === 'controlnet' ? 0.85 : 1, end: 1 })
 }
 const controlModels = computed(() => (fam.value?.control === 'controlnet' ? opts.value?.controlnets : opts.value?.patches) || [])
+// a control loaded from a picture can come without its picture (it isn't on this instance): not used until it has one
+const usedControls = computed(() => f.controls.filter((c) => c.image))
+async function setControlPicture(c, file) {
+  if (!file) return
+  const name = await send(file, 'control')
+  if (name) c.image = name
+}
 async function addReference(file) {
   if (!file) return
   const name = await send(file, 'reference')
@@ -360,7 +367,7 @@ function request() {
     seed: f.randomSeed ? undefined : Number(f.seed) || 0, edit: f.edit, modifiers: modifiers(),
   }
   if (f.image && canImage.value) Object.assign(r, { image: f.image, mask: f.mask || undefined, denoise: Number(f.denoise) })
-  if (fam.value?.control && f.controls.length) r.controls = f.controls
+  if (fam.value?.control && usedControls.value.length) r.controls = usedControls.value
   if (fam.value?.reference && f.references.length) Object.assign(r, { references: f.references, reference_strength: Number(f.referenceStrength) })
   if (detailUsed.value) {
     r.detailers = f.detailers.filter((d) => d.on !== false)
@@ -545,6 +552,16 @@ async function use(t, as) {
     open.tools = true
   } catch (e) { app.toast(e.message, 'error') }
 }
+// The gallery's "Edit with Serene" (#/serene?edit=<a gallery path>): that picture, taken like a result's "Edit this"
+let handedOver = ''
+watch([opts, () => route.value.query.edit], ([o, path]) => {
+  if (!o || !path || path === handedOver) return
+  handedOver = path
+  go('serene') // taken: reloading the page doesn't bring it in again
+  const parts = String(path).split('/')
+  const view = { filename: parts.pop(), subfolder: parts.join('/'), type: 'output' }
+  use({ file: { view }, url: viewUrl(view) }, 'edit')
+}, { immediate: true })
 /** Puts a request's settings in the form: a result's (Use its settings) or a picture's (Load settings). */
 function applySettings(r, { size = true } = {}) {
   const typed = r.source || {}
@@ -562,6 +579,14 @@ function applySettings(r, { size = true } = {}) {
   if (Array.isArray(r.detailers)) {
     f.detailOn = r.detailers.length > 0
     if (r.detailers.length) f.detailers = r.detailers.map((d) => ({ detector: d.detector || '', denoise: d.denoise ?? 0.4, prompt: d.prompt || '', on: true }))
+  }
+  if (Array.isArray(r.controls) && r.controls.length) { // its ControlNets: a model or picture that isn't here is chosen again
+    f.controls = r.controls.map((c) => ({
+      image: c.image || '', model: known(c.model, controlModels.value), preprocessor: known(c.preprocessor, opts.value?.preprocessors) || 'none',
+      strength: c.strength ?? (fam.value?.control === 'controlnet' ? 0.85 : 1), start: c.start ?? 0, end: c.end ?? 1,
+      ...(c.low != null && { low: c.low }), ...(c.high != null && { high: c.high }),
+    }))
+    open.tools = true
   }
   if (size && r.width && r.height) {
     f.width = round16(r.width)
@@ -947,7 +972,7 @@ async function setHighvram(on) {
             <button class="flex w-full items-center gap-2 px-3 py-2.5 text-left text-sm font-medium" :aria-expanded="open.tools" @click="open.tools = !open.tools">
               <Brush class="size-4 text-fg2" /> <span class="flex-1">Pictures and tools</span>
               <Tag v-if="f.image && !f.edit" tone="primary">{{ f.mask ? 'inpaint' : 'start picture' }}</Tag>
-              <Tag v-if="f.controls.length && fam?.control" tone="primary">{{ f.controls.length }} control</Tag>
+              <Tag v-if="usedControls.length && fam?.control" tone="primary">{{ usedControls.length }} control</Tag>
               <Tag v-if="f.references.length && fam?.reference" tone="primary">{{ f.references.length }} ref</Tag>
               <ChevronDown class="size-4 transition-transform" :class="open.tools && 'rotate-180'" />
             </button>
@@ -983,8 +1008,13 @@ async function setHighvram(on) {
                 <p class="mb-1 flex items-center gap-1.5 text-xs font-medium text-fg2"><Spline class="size-3.5" /> ControlNet (pose, lines, edges)</p>
                 <p v-if="!fam?.control" class="text-xs text-muted">Not available for {{ fam?.label || 'this model' }}. It works with SDXL-family models, Anima and Z-Image.</p>
                 <template v-else>
-                  <div v-for="(c, i) in f.controls" :key="c.image" class="mb-2 flex gap-3 rounded-lg bg-panel p-2">
-                    <img :src="src(c.image)" alt="" class="size-16 shrink-0 rounded-md object-cover" />
+                  <div v-for="(c, i) in f.controls" :key="`${i}:${c.image}`" class="mb-2 flex gap-3 rounded-lg bg-panel p-2">
+                    <img v-if="c.image" :src="src(c.image)" alt="" class="size-16 shrink-0 rounded-md object-cover" />
+                    <label v-else class="flex size-16 shrink-0 cursor-pointer flex-col items-center justify-center gap-0.5 rounded-md border border-dashed border-subtle text-center text-[11px] leading-tight text-fg2 hover:border-border"
+                           title="This control's picture isn't on this instance. It is not used until you add one.">
+                      <ImagePlus class="size-4" /> Add its picture
+                      <input type="file" class="sr-only" accept="image/*" @change="setControlPicture(c, $event.target.files[0]); $event.target.value = ''" />
+                    </label>
                     <div class="min-w-0 flex-1 space-y-1.5 text-xs text-fg2">
                       <div class="flex gap-1">
                         <select v-model="c.model" class="h-7 min-w-0 flex-1 rounded-md border border-subtle bg-card px-1" aria-label="ControlNet model">
