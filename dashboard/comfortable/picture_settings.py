@@ -4,7 +4,7 @@ Three kinds of picture carry them:
   * Serene's own (and turbo's): a "serene" text chunk with the request that made it (serene.stamp), exact.
   * any other ComfyUI picture: the "prompt" chunk, the graph it ran. The sampler is found and followed back:
     its model input through the LoRA loaders to the checkpoint or diffusion model, its positive and negative
-    to the text, its latent to the size.
+    to the text (and the ControlNets applied on the way: `controls`), its latent to the size.
   * A1111, Forge, SD.Next and Civitai pictures: the "parameters" chunk (PNG) or EXIF UserComment (JPEG,
     WebP): the prompt with <lora:name:weight> tags, "Negative prompt:", then "Steps: 25, Sampler: ...".
 The model and LoRAs are then matched to files on this instance (exact path, then file name, then the
@@ -13,6 +13,7 @@ library's names and hashes); what can't be matched is said in `notes`.
 import io
 import json
 import re
+from pathlib import Path
 
 SAMPLERS = {  # A1111 / Forge sampler names -> ComfyUI's
     "euler a": "euler_ancestral", "euler": "euler", "lms": "lms", "heun": "heun", "dpm2": "dpm_2", "dpm2 a": "dpm_2_ancestral",
@@ -30,6 +31,7 @@ MODEL_LOADERS = {"CheckpointLoaderSimple": "ckpt_name", "CheckpointLoader": "ckp
                  "UnetLoaderGGUF": "unet_name", "ImageOnlyCheckpointLoader": "ckpt_name"}
 LORA_LOADERS = ("LoraLoader", "LoraLoaderModelOnly")
 LATENTS = ("EmptyLatentImage", "EmptySD3LatentImage", "EmptyFlux2LatentImage", "EmptyHunyuanLatentVideo")
+COND_INPUTS = ("positive", "conditioning", "conditioning_1", "conditioning_to")  # where a conditioning node's own comes in
 _PARAM = re.compile(r'\s*([\w][\w \-/+]*?):\s*("(?:\\.|[^\\"])*"|[^,]*)(?:,|$)')
 _LORA_TAG = re.compile(r"<(?:lora|lyco):([^:>]+)(?::([-\d.]+))?(?::[^>]*)?>", re.I)
 
@@ -80,7 +82,7 @@ def from_serene(text):
     if not isinstance(d, dict):
         raise ValueError("Not Serene settings")
     keep = ("model", "folder", "family", "prompt", "negative", "width", "height", "loras", "vae", "steps", "cfg", "sampler", "scheduler",
-            "seed", "fast", "edit", "denoise", "detailers", "source", "references", "reference_strength", "upscaler", "shift")
+            "seed", "fast", "edit", "denoise", "detailers", "source", "references", "reference_strength", "upscaler", "shift", "controls")
     return {k: d[k] for k in keep if k in d and d[k] is not None}
 
 
@@ -124,12 +126,82 @@ def _cond_text(graph, v, depth=0):
             if t is not None:
                 return t
     if cls == "CFGGuider" or cls.startswith("ControlNetApply") or "Conditioning" in cls or "ReferenceLatent" in cls:
-        for k in ("positive", "conditioning", "conditioning_1", "conditioning_to"):
+        # a node that takes both (ControlNetApplyAdvanced, InpaintModelConditioning) gives positive on output 0
+        # and negative on output 1: the link's output says which one this is
+        keys = ("negative",) if link[1] == 1 and "negative" in ins else COND_INPUTS
+        for k in keys:
             if k in ins:
                 t = _cond_text(graph, ins[k], depth + 1)
                 if t is not None:
                     return t
     return None
+
+
+def _number(graph, v, default=None):
+    v = _value(graph, v, ("value", "float", "number"))
+    return v if isinstance(v, (int, float)) and not isinstance(v, bool) else default
+
+
+def _control_picture(graph, v):
+    """The picture behind a ControlNet's image input, as Serene asks for one: (its file in ComfyUI's input
+    folder, the preprocessor, that one's numbers). Resizing is passed through, and what Serene's own
+    preprocessors add is read as them (serene._control_map); behind anything else the file isn't the control
+    map, so no file is given."""
+    pre, extra, inverted = "none", {}, False
+    link, hops = _link(v), 0
+    while link and hops < 8 and str(link[0]) in graph:
+        hops += 1
+        node = graph[str(link[0])]
+        cls, ins = node.get("class_type") or "", node.get("inputs") or {}
+        if cls == "LoadImage":
+            if inverted and pre != "lineart" or not isinstance(ins.get("image"), str):
+                break
+            return ins["image"], pre, extra
+        if cls == "Canny" and pre == "none":
+            pre = "lineart" if inverted else "canny"
+            extra = {k: _number(graph, ins.get(src)) for k, src in (("low", "low_threshold"), ("high", "high_threshold"))}
+            extra = {k: x for k, x in extra.items() if x is not None}
+        elif cls == "ImageInvert" and pre == "none" and not inverted:
+            inverted = True
+        elif cls == "SDPoseDrawKeypoints" and pre == "none" and not inverted:
+            pre = "pose"
+            link = _link(ins.get("keypoints"))
+            continue
+        elif not (cls == "SDPoseKeypointExtractor" and pre == "pose") and not cls.startswith(("ImageScale", "ImageResize")):
+            break
+        link = _link(ins.get("image"))
+    return None, "none", {}
+
+
+def _controls(graph, v):
+    """The ControlNets applied to a conditioning input, first applied first, as Serene's `controls`:
+    [{model, strength, start, end, preprocessor, image}]. `image` is the LoadImage's file in ComfyUI's input
+    folder (what Serene's own `image` is) and is left out when the graph doesn't lead to one."""
+    found, link, hops = [], _link(v), 0
+    while link and hops < 32 and str(link[0]) in graph:
+        hops += 1
+        ins = graph[str(link[0])].get("inputs") or {}
+        if _link(ins.get("control_net")):
+            c, loader, n = {}, _link(ins["control_net"]), 0
+            while loader and n < 4 and str(loader[0]) in graph:  # through a union type setter to the loader
+                n += 1
+                lins = graph[str(loader[0])].get("inputs") or {}
+                if isinstance(lins.get("control_net_name"), str):
+                    c["model"] = lins["control_net_name"]
+                    break
+                loader = _link(lins.get("control_net"))
+            strength = _number(graph, ins.get("strength"))
+            if strength is not None:
+                c["strength"] = strength
+            # the plain ControlNetApply has no range: it holds from start to end
+            c["start"], c["end"] = _number(graph, ins.get("start_percent"), 0.0), _number(graph, ins.get("end_percent"), 1.0)
+            image, c["preprocessor"], extra = _control_picture(graph, ins.get("image"))
+            c.update(extra)
+            if image:
+                c["image"] = image
+            found.append(c)
+        link = next((l for l in (_link(ins.get(k)) for k in COND_INPUTS) if l), None)
+    return found[::-1]
 
 
 def _value(graph, v, keys=("seed", "noise_seed", "value", "int", "number")):
@@ -186,6 +258,9 @@ def from_graph(graph):
         out["prompt"] = p
     if n is not None:
         out["negative"] = n
+    controls = _controls(graph, pos)
+    if controls:
+        out["controls"] = controls
     # the model, back through LoRA loaders and patches
     loras, link, hops = [], _link(model), 0
     while link and hops < 64 and str(link[0]) in graph:
@@ -326,8 +401,22 @@ def _match(name, names, library=(), hash_=None, hint=None):
     return None
 
 
-def resolve(s, have, library=()):
-    """Matches the settings' model, LoRAs and VAE to this instance's files; returns (settings, notes)."""
+def _input_file(folder, name):
+    """Whether `name`, as a LoadImage names it, is a file in ComfyUI's input folder `folder`. A picture it
+    takes from its output or temp folder ("x.png [output]") isn't looked for."""
+    if re.search(r"\[(output|temp)\]$", name):
+        return True
+    try:
+        folder = Path(folder).resolve()
+        p = (folder / re.sub(r"\s*\[input\]$", "", name)).resolve()
+        return p.is_file() and folder in p.parents
+    except (OSError, ValueError):
+        return False
+
+
+def resolve(s, have, library=(), inputs=None):
+    """Matches the settings' model, LoRAs, ControlNets and VAE to this instance's files; returns (settings, notes).
+    `inputs` is ComfyUI's input folder: a control picture that isn't in it is left out and said."""
     notes = []
     models = set(have.get("checkpoints", ())) | set(have.get("diffusion_models", ()))
     want, hint = s.get("model"), s.pop("model_hint", None)
@@ -352,6 +441,25 @@ def resolve(s, have, library=()):
             notes.append(f"LoRA {_stem(name)} isn't on this instance: left out.")
     if "loras" in s:
         s["loras"] = loras
+    control_models = set(have.get("controlnet", ())) | set(have.get("model_patches", ()))
+    controls = [dict(c) for c in s.get("controls") or [] if isinstance(c, dict)]
+    for c in controls:  # kept with its numbers either way: another ControlNet or its picture can be given again
+        name = str(c.get("model") or "")
+        found = _match(name, control_models, library) if name else None
+        if found:
+            c["model"] = found
+        elif name:
+            notes.append(f"The ControlNet {_stem(name)} isn't on this instance: pick another for its control picture.")
+            c.pop("model")
+        image = str(c.get("image") or "")
+        if not image:
+            c.pop("image", None)
+            notes.append("A ControlNet's picture isn't named in this picture's settings: add it again.")
+        elif inputs is not None and not _input_file(inputs, image):
+            notes.append(f"The control picture {image.replace(chr(92), '/').split('/')[-1]} isn't on this instance: add it again.")
+            c.pop("image")
+    if "controls" in s:
+        s["controls"] = controls
     if s.get("vae"):
         v = _match(s["vae"], have.get("vae", ()))
         if v:
@@ -383,8 +491,9 @@ def _own_files(s):
         s.pop("vae")
 
 
-def read(data, filename="", have=None, library=()):
-    """Everything Load settings needs: {"source", "settings", "notes", "size"} for one picture's bytes."""
+def read(data, filename="", have=None, library=(), inputs=None):
+    """Everything Load settings needs: {"source", "settings", "notes", "size"} for one picture's bytes.
+    `inputs` is the folder control pictures are looked for in: ComfyUI's input folder unless given."""
     try:
         t = texts(data)
     except Exception:
@@ -411,7 +520,10 @@ def read(data, filename="", have=None, library=()):
     if source != "serene":
         _own_files(settings)
     if have is not None:
-        settings, more = resolve(settings, have, library)
+        if inputs is None:
+            from . import config
+            inputs = config.COMFY_DIR / "input"
+        settings, more = resolve(settings, have, library, inputs if Path(inputs).is_dir() else None)
         notes += more
     for k in ("steps", "seed", "width", "height"):
         if k in settings:

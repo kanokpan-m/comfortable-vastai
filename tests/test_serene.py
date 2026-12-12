@@ -733,6 +733,19 @@ class PictureSettingsTests(unittest.TestCase):
         self.assertEqual(r["notes"], [])
         self.assertEqual(r["size"], "32x48")
 
+    def test_serene_stamp_keeps_its_controlnets(self):
+        import json
+        from comfortable import picture_settings
+        inputs = Path(tempfile.mkdtemp())
+        (inputs / "pose.png").write_bytes(b"x")
+        controls = [{"image": "pose.png", "model": "openpose_xl.safetensors", "preprocessor": "pose", "strength": 0.7, "end": 0.8},
+                    {"image": "../outside.png", "model": "gone.safetensors"}]
+        stamp = {"model": "WAI-Nsfw-Illustrious-17.safetensors", "prompt": "1girl", "seed": 1, "controls": controls, "v": 1}
+        have = {**self.HAVE, "controlnet": {"sdxl/openpose_xl.safetensors"}}
+        r = picture_settings.read(self.png(serene=json.dumps(stamp)), "x.png", have, [], inputs)
+        self.assertEqual(r["settings"]["controls"], [{**controls[0], "model": "sdxl/openpose_xl.safetensors"}, {}])
+        self.assertEqual(len(r["notes"]), 2)  # the second's ControlNet and its picture aren't here
+
     def test_comfyui_graph_followed_back_from_the_sampler(self):
         import json
         g, _ = serene.build({"model": "WAI-Nsfw-Illustrious-17.safetensors", "folder": "checkpoints", "prompt": "1girl, beach", "negative": "bad",
@@ -747,6 +760,95 @@ class PictureSettingsTests(unittest.TestCase):
         self.assertEqual([l["name"] for l in s["loras"]], ["style/veera.safetensors"])
         self.assertEqual(s["detailers"], [{"detector": "bbox/face_yolov8m.pt", "denoise": 0.3}])
         self.assertTrue(any("gone" in n for n in r["notes"]))
+
+    @staticmethod
+    def plain_graph(controlnet=True):
+        """A graph as ComfyUI saves one: checkpoint, LoRA, two prompts, (a ControlNet on both,) the sampler."""
+        g = {
+            "1": {"class_type": "CheckpointLoaderSimple", "inputs": {"ckpt_name": "WAI-Nsfw-Illustrious-17.safetensors"}},
+            "2": {"class_type": "LoraLoader", "inputs": {"model": ["1", 0], "clip": ["1", 1], "lora_name": "veera.safetensors",
+                                                         "strength_model": 0.8, "strength_clip": 0.8}},
+            "3": {"class_type": "CLIPTextEncode", "inputs": {"text": "pixel art knight", "clip": ["2", 1]}},
+            "4": {"class_type": "CLIPTextEncode", "inputs": {"text": "blurry, 3d", "clip": ["2", 1]}},
+            "5": {"class_type": "EmptyLatentImage", "inputs": {"width": 1024, "height": 1024, "batch_size": 1}},
+            "9": {"class_type": "KSampler", "inputs": {"model": ["2", 0], "positive": ["3", 0], "negative": ["4", 0], "latent_image": ["5", 0],
+                                                       "seed": 11, "steps": 28, "cfg": 6.0, "sampler_name": "euler_ancestral",
+                                                       "scheduler": "normal", "denoise": 1.0}},
+            "10": {"class_type": "VAEDecode", "inputs": {"samples": ["9", 0], "vae": ["1", 2]}},
+            "11": {"class_type": "SaveImage", "inputs": {"images": ["10", 0], "filename_prefix": "sprite"}},
+        }
+        if controlnet:
+            g["6"] = {"class_type": "ControlNetLoader", "inputs": {"control_net_name": "openpose_xl.safetensors"}}
+            g["7"] = {"class_type": "LoadImage", "inputs": {"image": "pose.png"}}
+            g["8"] = {"class_type": "ControlNetApplyAdvanced", "inputs": {
+                "positive": ["3", 0], "negative": ["4", 0], "control_net": ["6", 0], "image": ["7", 0], "vae": ["1", 2],
+                "strength": 0.45, "start_percent": 0.0, "end_percent": 0.4}}
+            g["9"]["inputs"].update(positive=["8", 0], negative=["8", 1])
+        return g
+
+    PLAIN = {"steps": 28, "cfg": 6.0, "sampler": "euler_ancestral", "scheduler": "normal", "denoise": 1.0, "seed": 11,
+             "prompt": "pixel art knight", "negative": "blurry, 3d", "model": "WAI-Nsfw-Illustrious-17.safetensors", "folder": "checkpoints",
+             "loras": [{"name": "veera.safetensors", "strength": 0.8}], "width": 1024, "height": 1024}
+    CONTROL = {"model": "openpose_xl.safetensors", "strength": 0.45, "start": 0.0, "end": 0.4, "preprocessor": "none", "image": "pose.png"}
+
+    def test_a_graph_without_controlnet_reads_as_before(self):
+        from comfortable import picture_settings
+        self.assertEqual(picture_settings.from_graph(self.plain_graph(controlnet=False)), self.PLAIN)
+
+    def test_a_controlnet_between_the_prompts_and_the_sampler(self):
+        import json
+        from comfortable import picture_settings
+        g = self.plain_graph()
+        # the negative is the ControlNet's output 1, not its positive again; the ControlNet comes back as a control
+        self.assertEqual(picture_settings.from_graph(g), {**self.PLAIN, "controls": [self.CONTROL]})
+        # matched to this instance's file, like a LoRA; one that isn't here keeps its numbers and says so
+        have = {**self.HAVE, "controlnet": {"sdxl/openpose_xl.safetensors"}}
+        inputs = Path(tempfile.mkdtemp())  # ComfyUI's input folder, with the control picture in it
+        (inputs / "pose.png").write_bytes(b"x")
+        r = picture_settings.read(self.png(prompt=json.dumps(g)), "x.png", have, [], inputs)
+        self.assertEqual(r["settings"]["controls"], [{**self.CONTROL, "model": "sdxl/openpose_xl.safetensors"}])
+        self.assertEqual(r["notes"], [])
+        r = picture_settings.read(self.png(prompt=json.dumps(g)), "x.png", self.HAVE, [], inputs)
+        self.assertEqual(r["settings"]["controls"], [{k: v for k, v in self.CONTROL.items() if k != "model"}])
+        self.assertEqual((r["settings"]["negative"], len(r["notes"])), ("blurry, 3d", 1))
+        self.assertIn("openpose_xl", r["notes"][0])
+        # a control picture that isn't in the input folder (the picture was made elsewhere) is left out and said
+        (inputs / "pose.png").unlink()
+        r = picture_settings.read(self.png(prompt=json.dumps(g)), "x.png", have, [], inputs)
+        self.assertEqual(r["settings"]["controls"], [{**{k: v for k, v in self.CONTROL.items() if k != "image"}, "model": "sdxl/openpose_xl.safetensors"}])
+        self.assertEqual(len(r["notes"]), 1)
+        self.assertIn("pose.png", r["notes"][0])
+        # other nodes that pass both prompts on: output 1 is the negative there too
+        g["12"] = {"class_type": "InpaintModelConditioning", "inputs": {"positive": ["8", 0], "negative": ["8", 1], "vae": ["1", 2],
+                                                                        "pixels": ["7", 0], "mask": ["7", 1]}}
+        g["9"]["inputs"].update(positive=["12", 0], negative=["12", 1])
+        s = picture_settings.from_graph(g)
+        self.assertEqual((s["prompt"], s["negative"], s["controls"]), ("pixel art knight", "blurry, 3d", [self.CONTROL]))
+        # the plain ControlNetApply (one prompt, no range), and a picture this can't follow to a file
+        g = self.plain_graph()
+        g["7b"] = {"class_type": "SomeDepthPreprocessor", "inputs": {"image": ["7", 0]}}
+        g["8"] = {"class_type": "ControlNetApply", "inputs": {"conditioning": ["3", 0], "control_net": ["6", 0], "image": ["7b", 0], "strength": 0.7}}
+        g["9"]["inputs"].update(positive=["8", 0], negative=["4", 0])
+        s = picture_settings.from_graph(g)
+        self.assertEqual(s["controls"], [{"model": "openpose_xl.safetensors", "strength": 0.7, "start": 0.0, "end": 1.0, "preprocessor": "none"}])
+        self.assertEqual((s["prompt"], s["negative"]), ("pixel art knight", "blurry, 3d"))
+
+    def test_chained_controlnets_each_come_back_in_order(self):
+        from comfortable import picture_settings
+        controls = [{"image": "photo.png", "model": "union.safetensors", "preprocessor": "canny", "strength": 0.7, "end": 0.8},
+                    {"image": "depth.png", "model": "depth.safetensors", "start": 0.1},
+                    {"image": "ink.png", "model": "union.safetensors", "preprocessor": "lineart", "low": 0.2, "high": 0.5},
+                    {"image": "dancer.png", "model": "union.safetensors", "preprocessor": "pose"}]
+        g, _ = serene.build({**SDXL, "prompt": "a fox", "negative": "blurry", "seed": 5, "controls": controls}, HAVE)
+        s = picture_settings.from_graph(g)
+        self.assertEqual((s["prompt"], s["negative"]), ("a fox", "blurry"))
+        self.assertEqual(s["controls"], [
+            {"model": "union.safetensors", "strength": 0.7, "start": 0.0, "end": 0.8, "preprocessor": "canny", "low": 0.15, "high": 0.4, "image": "photo.png"},
+            {"model": "depth.safetensors", "strength": 0.85, "start": 0.1, "end": 1.0, "preprocessor": "none", "image": "depth.png"},
+            {"model": "union.safetensors", "strength": 0.85, "start": 0.0, "end": 1.0, "preprocessor": "lineart", "low": 0.2, "high": 0.5, "image": "ink.png"},
+            {"model": "union.safetensors", "strength": 0.85, "start": 0.0, "end": 1.0, "preprocessor": "pose", "image": "dancer.png"}])
+        g2, _ = serene.build({**SDXL, "prompt": "a fox", "negative": "blurry", "seed": 5, "controls": s["controls"]}, HAVE)
+        self.assertEqual(g2, g)  # what was read builds the same graph again
 
     def test_a1111_parameters_in_a_png_and_a_jpeg(self):
         text = ("masterpiece, 1girl, <lora:veera:0.8> smile, <lora:missing_one>\n"
