@@ -46,7 +46,7 @@ watch(() => app.models, () => { if (opts.value) api.get('serene').then((o) => (o
 // ---- the form, remembered between visits -----------------------------------------------------------------
 const KEY = 'comfortable-serene'
 const blank = () => ({
-  model: '', family: '', edit: false, prompt: '', negative: '', aspect: '3:4', width: 0, height: 0, count: 1, fast: false, draft: false,
+  model: '', family: '', edit: false, prompt: '', negative: '', aspect: '3:4', width: 0, height: 0, customSize: false, count: 1, fast: false, draft: false,
   loras: [], vae: '', steps: null, cfg: null, sampler: '', scheduler: '', seed: 0, randomSeed: true,
   image: '', mask: '', denoise: 0.6, controls: [], references: [], referenceStrength: 0.8, replace: false,
   ideas: 6, upscaler: '', upscaleDenoise: 0.35, tile: 'm', v: 2, groupsOff: [], negGroupsOff: [],
@@ -87,7 +87,7 @@ function pickModel(name) {
   f.sampler = f.scheduler = ''
   if (!fam.value?.fast) f.fast = false
   if (!fam.value?.edit) f.edit = false
-  if (!sizeFromImage.value) setAspect(f.aspect)
+  if (!sizeFromImage.value && !f.customSize) setAspect(f.aspect)
 }
 function setEdit(on) {
   if (on && !fam.value?.edit) {
@@ -235,7 +235,18 @@ function sized(ratio) {
 function setAspect(a) {
   f.aspect = a
   sizeFromImage.value = false
+  f.customSize = false
   ;[f.width, f.height] = sized(ASPECTS[a] || 1)
+}
+/** A width or height typed by hand (a multiple of 16, 256 to 4096, as serene.py takes it): kept until a shape is picked. */
+function setSize(key, input) {
+  const n = Math.round(Number(input.value) / 16) * 16
+  if (n) {
+    f[key] = Math.max(256, Math.min(4096, n))
+    f.customSize = true
+    sizeFromImage.value = false
+  }
+  input.value = f[key] // what was kept, when it was rounded or refused
 }
 watch(fam, (x) => { if (x && (!f.width || !f.height)) setAspect(f.aspect) }, { immediate: true })
 
@@ -260,6 +271,7 @@ function sizeFrom(url) {
   img.onload = () => {
     ;[f.width, f.height] = sized(img.naturalWidth / img.naturalHeight)
     sizeFromImage.value = true
+    f.customSize = false
   }
   img.src = url
 }
@@ -274,7 +286,7 @@ async function setImage(file) {
 function clearImage() {
   f.image = f.mask = ''
   f.edit = false
-  setAspect(f.aspect)
+  if (sizeFromImage.value || !f.customSize) setAspect(f.aspect)
 }
 const painter = ref(false)
 const maskPreview = ref('')
@@ -552,15 +564,18 @@ async function use(t, as) {
     open.tools = true
   } catch (e) { app.toast(e.message, 'error') }
 }
-// The gallery's "Edit with Serene" (#/serene?edit=<a gallery path>): that picture, taken like a result's "Edit this"
+// The gallery's hand-overs. "Edit with Serene" (#/serene?edit=<a gallery path>) takes that picture like a result's
+// "Edit this"; "Open in Serene" (#/serene?open=<a gallery path>) loads the settings it was made with, to make it again.
+const galleryView = (path) => { const parts = String(path).split('/'); return { filename: parts.pop(), subfolder: parts.join('/'), type: 'output' } }
 let handedOver = ''
-watch([opts, () => route.value.query.edit], ([o, path]) => {
+watch([opts, () => route.value.query.edit, () => route.value.query.open], async ([o, edit, opened]) => {
+  const path = edit || opened
   if (!o || !path || path === handedOver) return
   handedOver = path
-  go('serene') // taken: reloading the page doesn't bring it in again
-  const parts = String(path).split('/')
-  const view = { filename: parts.pop(), subfolder: parts.join('/'), type: 'output' }
-  use({ file: { view }, url: viewUrl(view) }, 'edit')
+  if (edit) await use({ file: { view: galleryView(path) }, url: viewUrl(galleryView(path)) }, 'edit')
+  else await loadSettings(null, path)
+  // taken: reloading the page doesn't bring it in again
+  if (route.value.view === 'serene' && (route.value.query.edit || route.value.query.open)) go('serene')
 }, { immediate: true })
 /** Puts a request's settings in the form: a result's (Use its settings) or a picture's (Load settings). */
 function applySettings(r, { size = true } = {}) {
@@ -594,6 +609,8 @@ function applySettings(r, { size = true } = {}) {
     sizeFromImage.value = false
     const ratio = r.width / r.height
     f.aspect = Object.keys(ASPECTS).reduce((best, a) => (Math.abs(ASPECTS[a] - ratio) < Math.abs(ASPECTS[best] - ratio) ? a : best), '1:1')
+    const [w, h] = sized(ASPECTS[f.aspect])
+    f.customSize = w !== f.width || h !== f.height // its own size, not the shape's: kept when the model changes
   }
 }
 function useSettings(t) {
@@ -603,25 +620,32 @@ function useSettings(t) {
 }
 
 // ---- Load settings: the settings a picture was made with (picture_settings.py) ---------------------------------------
-const loaded = ref(null) // {name, source, notes, undo, file, url}
+const loaded = ref(null) // {name, source, notes, undo, url, and file (from this device) or view (a gallery picture)}
 const SOURCE = {
   serene: 'Made in Serene: every setting is back, seed included.',
   comfyui: 'Made in ComfyUI: read from the workflow saved in it.',
   a1111: 'Made in A1111, Forge or Civitai: read from its parameters.',
 }
-async function loadSettings(file) {
-  if (!file) return
+/** From a picture on this device (`file`), or one in the gallery (`path`: read on the instance, nothing is sent up). */
+async function loadSettings(file, path = '') {
+  if (!file && !path) return
   busy.value = 'settings'
   try {
-    const fd = new FormData()
-    fd.append('file', file, file.name || 'picture.png')
-    const res = await fetch(api.url('serene/settings'), { method: 'POST', body: fd })
-    const data = await res.json().catch(() => ({}))
-    if (!res.ok) throw new Error(data.error || res.statusText)
+    let data
+    if (path) data = await api.post('serene/settings', { path })
+    else {
+      const fd = new FormData()
+      fd.append('file', file, file.name || 'picture.png')
+      const res = await fetch(api.url('serene/settings'), { method: 'POST', body: fd })
+      data = await res.json().catch(() => ({}))
+      if (!res.ok) throw new Error(data.error || res.statusText)
+    }
     const undo = JSON.parse(JSON.stringify(f))
     applySettings(data.settings || {})
     if (loaded.value?.url) URL.revokeObjectURL(loaded.value.url)
-    loaded.value = { name: file.name || 'the picture', source: data.source, notes: data.notes || [], undo, file, url: URL.createObjectURL(file) }
+    const from = path ? { name: path.split('/').pop(), view: galleryView(path), url: api.url('gallery/thumb', { path }) }
+      : { name: file.name || 'the picture', file, url: URL.createObjectURL(file) }
+    loaded.value = { ...from, source: data.source, notes: data.notes || [], undo }
   } catch (e) {
     app.toast('No settings read', 'error', e.message)
   } finally {
@@ -637,7 +661,8 @@ function closeLoaded() {
   loaded.value = null
 }
 async function startFromLoaded() {
-  const file = loaded.value?.file
+  const { file, view } = loaded.value || {}
+  if (view) return use({ file: { view }, url: viewUrl(view) }, 'image') // a gallery picture: copied on the instance
   if (!file) return
   await setImage(file)
   open.tools = true
@@ -873,10 +898,17 @@ async function setHighvram(on) {
           <!-- Size and speed ------------------------------------------------------------------------------------- -->
           <section v-if="!f.edit" class="space-y-2">
             <div class="flex items-center justify-between"><p class="text-xs font-medium text-fg2">Shape</p>
-              <span class="text-xs text-muted tabular">{{ f.width }} × {{ f.height }}<template v-if="sizeFromImage"> · from the picture</template></span></div>
+              <span class="flex items-center gap-1 text-xs text-muted tabular">
+                <template v-if="sizeFromImage">from the picture</template><template v-else-if="f.customSize">your size</template>
+                <input :value="f.width" type="number" min="256" max="4096" step="16" aria-label="Width" title="Width in pixels. Type any size: it is rounded to a multiple of 16."
+                       class="h-6 w-16 rounded border border-subtle bg-panel px-1 text-right text-fg tabular" @change="setSize('width', $event.target)" />
+                ×
+                <input :value="f.height" type="number" min="256" max="4096" step="16" aria-label="Height" title="Height in pixels. Type any size: it is rounded to a multiple of 16."
+                       class="h-6 w-16 rounded border border-subtle bg-panel px-1 text-right text-fg tabular" @change="setSize('height', $event.target)" />
+              </span></div>
             <div class="grid grid-cols-7 gap-1">
               <button v-for="(_, a) in ASPECTS" :key="a" class="h-8 rounded-md border text-[11px]" :disabled="sizeFromImage"
-                      :class="f.aspect === a && !sizeFromImage ? 'border-primary bg-primary-soft text-primary-hover' : 'border-subtle bg-card text-fg2 hover:text-fg disabled:opacity-40'" @click="setAspect(a)">{{ a }}</button>
+                      :class="f.aspect === a && !sizeFromImage && !f.customSize ? 'border-primary bg-primary-soft text-primary-hover' : 'border-subtle bg-card text-fg2 hover:text-fg disabled:opacity-40'" @click="setAspect(a)">{{ a }}</button>
             </div>
           </section>
           <section v-if="fam?.fast || fam?.draft" class="space-y-2 rounded-xl border border-subtle bg-card px-3 py-2.5">

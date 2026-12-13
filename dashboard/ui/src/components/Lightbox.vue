@@ -2,7 +2,7 @@
 import { computed, ref, watch } from 'vue'
 import { DialogRoot, DialogPortal, DialogOverlay, DialogContent, DialogTitle } from 'reka-ui'
 import { onKeyStroke } from '@vueuse/core'
-import { X, ChevronLeft, ChevronRight, Download, Star, Trash2, Copy, FileJson, Info, PencilLine } from '@lucide/vue'
+import { X, ChevronLeft, ChevronRight, Download, Star, Trash2, Copy, FileJson, Info, PencilLine, Feather } from '@lucide/vue'
 import { api } from '../lib/api'
 import { go } from '../lib/route'
 import { bytes, ago } from '../lib/format'
@@ -71,7 +71,9 @@ async function del() {
           <DialogTitle class="break-all text-sm font-medium">{{ it.name }}</DialogTitle>
           <p class="mt-1 text-xs text-fg2 tabular">{{ it.folder || 'output' }} · {{ bytes(it.size) }} · {{ ago(it.mtime) }} · {{ index + 1 }} of {{ items.length }}</p>
           <div class="mt-3 flex flex-wrap gap-2">
-            <Btn v-if="it.kind === 'image'" size="sm" variant="primary" title="Open this picture in Serene as the picture to edit. It is copied on the instance: nothing to download."
+            <Btn v-if="it.kind === 'image'" size="sm" variant="primary" title="Load the settings this picture was made with into Serene (model, prompt, LoRAs, seed), ready to make it again."
+                 @click="go('serene', { open: it.path })"><Feather class="size-3.5" /> Open in Serene</Btn>
+            <Btn v-if="it.kind === 'image'" size="sm" title="Open this picture in Serene as the picture to edit. It is copied on the instance: nothing to download."
                  @click="go('serene', { edit: it.path })"><PencilLine class="size-3.5" /> Edit with Serene</Btn>
             <Btn size="sm" as="a" :href="`${file}&download=1`"><Download class="size-3.5" /> Download</Btn>
             <Btn size="sm" :aria-pressed="it.starred" @click="emit('star', it)"><Star class="size-3.5" :class="it.starred && 'fill-[var(--warning)] text-warn'" /> {{ it.starred ? 'Starred' : 'Star' }}</Btn>
