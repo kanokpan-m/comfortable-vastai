@@ -4,7 +4,7 @@ import { onKeyStroke } from '@vueuse/core'
 import {
   Feather, ImagePlus, X, Plus, ChevronDown, LoaderCircle, Square, Download, Layers, SlidersHorizontal, CircleAlert, Shuffle,
   Brush, Spline, Images, PencilLine, GraduationCap, Gauge, Trash2, Eye, Sparkles, Maximize2, Check, LayoutGrid, ChevronRight, Zap,
-  ScanFace, ImageUp, Tags, Dices, Undo2,
+  ScanFace, ImageUp, Tags, Dices, Undo2, Copy,
 } from '@lucide/vue'
 import { api } from '../lib/api'
 import { go, route } from '../lib/route'
@@ -23,6 +23,7 @@ import ModelPicker from '../components/ModelPicker.vue'
 import SereneViewer from '../components/SereneViewer.vue'
 import PromptBox from '../components/PromptBox.vue'
 import { effectivePrompt, parseTagList, promptText, splitTags, tagKey } from '../lib/prompt'
+import { openTabs, addTab, duplicateTab, closeTab, restoreTab, renameTab, moveTab, tabLabel, isEmptyForm } from '../lib/tabs'
 
 // One screen for every image model: settings on the left, pictures on the right. Pick a model, type,
 // press Generate (or Ideate for quick drafts to choose from), then Keep or Upscale the ones you like.
@@ -43,8 +44,9 @@ async function load() {
 onMounted(load)
 watch(() => app.models, () => { if (opts.value) api.get('serene').then((o) => (opts.value = o)).catch(() => {}) })
 
-// ---- the form, remembered between visits -----------------------------------------------------------------
-const KEY = 'comfortable-serene'
+// ---- the form, remembered between visits: one per tab (lib/tabs.js), `f` being the tab in view ---------------------
+const KEY = 'comfortable-serene' // the one form saved before there were tabs: it becomes the first tab
+const TABS_KEY = 'comfortable-serene-tabs'
 const blank = () => ({
   model: '', family: '', edit: false, prompt: '', negative: '', aspect: '3:4', width: 0, height: 0, customSize: false, count: 1, fast: false, draft: false,
   loras: [], vae: '', steps: null, cfg: null, sampler: '', scheduler: '', seed: 0, randomSeed: true,
@@ -57,15 +59,26 @@ const blank = () => ({
   batch: 8, // pictures per job: a press of more is several jobs
   mods: { on: false, pools: [], seedJump: false, sweep: { param: '', from: null, to: null }, shapes: [] }, // variety across pictures
 })
-const saved = (() => { try { return JSON.parse(localStorage.getItem(KEY) || '{}') } catch { return {} } })()
-if (saved.v !== 2) saved.replace = false // pressing Generate again now queues more instead of replacing
-const f = reactive({ ...blank(), ...saved, v: 2 })
-for (const [k, v] of Object.entries(blank())) { // settings added since the form was saved: their defaults
-  if (v && typeof v === 'object' && !Array.isArray(v)) f[k] = { ...v, ...(f[k] || {}) }
+const stored = (key) => { try { return JSON.parse(localStorage.getItem(key) || 'null') } catch { return null } }
+const copyOf = (x) => JSON.parse(JSON.stringify(x))
+/** A saved form made whole, as its own copy: settings added since it was saved get their defaults. */
+function whole(form) {
+  const b = blank()
+  const out = { ...b, ...copyOf(form || {}), v: 2 }
+  if (form?.v !== 2) out.replace = false // pressing Generate again now queues more instead of replacing
+  for (const [k, v] of Object.entries(b)) if (v && typeof v === 'object' && !Array.isArray(v)) out[k] = { ...v, ...(out[k] || {}) }
+  return out
 }
-watch(f, () => { try { localStorage.setItem(KEY, JSON.stringify(f)) } catch { /* private mode */ } }, { deep: true })
-const open = reactive({ negative: false, tools: !!(f.image || f.controls.length || f.references.length), advanced: false, turbo: false,
+const tabs = reactive(openTabs(stored(TABS_KEY), stored(KEY)))
+const tabNow = () => tabs.tabs.find((t) => t.id === tabs.active)
+const f = reactive(whole(tabNow().form))
+// the tab in view is saved from `f`; the others as they were left
+watch([f, tabs], () => {
+  try { localStorage.setItem(TABS_KEY, JSON.stringify({ ...tabs, tabs: tabs.tabs.map((t) => (t.id === tabs.active ? { ...t, form: f } : t)) })) } catch { /* private mode */ }
+}, { deep: true })
+const sections = () => ({ negative: false, tools: !!(f.image || f.controls.length || f.references.length), advanced: false, turbo: false,
   presets: false, variety: f.mods.on })
+const open = reactive(sections())
 const limits = computed(() => opts.value?.limits || { batch: 8, max_batch: 64, max_count: 10000 })
 const previews = reactive({}) // input name -> object URL of what was just uploaded
 
@@ -74,12 +87,13 @@ const families = computed(() => Object.fromEntries((opts.value?.families || []).
 const picked = computed(() => models.value.find((m) => m.name === f.model) || null)
 const familyId = computed(() => f.family || picked.value?.family || '')
 const fam = computed(() => families.value[familyId.value] || null)
-// First visit: the first model that is ready to run.
-watch(opts, (o) => {
-  if (!o || (f.model && models.value.some((m) => m.name === f.model))) return
+// First visit, or a tab whose model isn't on this instance: the first model that is ready to run.
+function ensureModel() {
+  if (!opts.value || (f.model && models.value.some((m) => m.name === f.model))) return
   const ready = models.value.find((m) => m.family && !families.value[m.family].missing.length) || models.value.find((m) => m.family)
   f.model = ready?.name || ''
-})
+}
+watch(opts, ensureModel)
 function pickModel(name) {
   f.model = name
   f.family = ''
@@ -335,7 +349,8 @@ function addDetailPass() {
 }
 
 // ---- running ------------------------------------------------------------------------------------------------------
-const { jobs, addMany, cancel, cancelMany, clear } = useJobs('comfortable-serene-jobs', 120)
+const { jobs, addMany, cancel, cancelMany, save: saveJobs } = useJobs('comfortable-serene-jobs', 120)
+for (const j of jobs.value) if (!j.tab) j.tab = tabs.active // queued before there were tabs
 const running = ref('')
 const problems = computed(() => {
   const p = []
@@ -387,12 +402,12 @@ function request() {
   }
   return r
 }
-async function queue(req, kind) {
+async function queue(req, kind, tab = tabs.active) {
   const r = await api.post('serene/run', req)
   const at = Date.now()
   const list = r.jobs || r.prompt_ids.map((id, i) => ({ prompt_id: id, seed: r.seeds?.[i] ?? r.seed, count: req.count || 1 }))
   addMany(list.map((j, i) => ({
-    id: j.prompt_id, batch: at, n: i, kind, seed: j.seed, width: j.width || r.width || req.width, height: j.height || r.height || req.height,
+    id: j.prompt_id, tab, batch: at, n: i, kind, seed: j.seed, width: j.width || r.width || req.width, height: j.height || r.height || req.height,
     draft: !!r.draft, count: j.count || 1, prompt: String(j.prompt ?? req.prompt ?? '').slice(0, 120), vary: j.vary || null,
     req: { ...(j.request || req), seed: j.seed },
   })))
@@ -430,10 +445,13 @@ onKeyStroke('Enter', (e) => {
 
 // ---- results: one tile per picture, and one per job still running --------------------------------------------
 const isImage = (file) => /\.(png|jpe?g|webp|gif)$/i.test(file.filename)
+// Each job belongs to the tab it was queued from; the results show that tab's, or every tab's.
+const seen = (j) => tabs.results === 'all' || j.tab === tabs.active
+const seenJobs = computed(() => jobs.value.filter(seen))
 const tiles = computed(() => {
   const out = []
   // Newest run first; within a run, in the order it was queued (left to right).
-  const ordered = [...jobs.value].sort((a, b) => (b.batch || b.at) - (a.batch || a.at) || (a.n || 0) - (b.n || 0))
+  const ordered = [...seenJobs.value].sort((a, b) => (b.batch || b.at) - (a.batch || a.at) || (a.n || 0) - (b.n || 0))
   for (const j of ordered) {
     if (OPEN.includes(j.state)) {
       for (let i = 0; i < (j.count || 1); i++) out.push({ key: `${j.id}-${i}`, job: j, state: 'open', first: i === 0, i })
@@ -448,8 +466,10 @@ const SHOW_STEP = 240 // tiles drawn at once; a press of thousands draws more on
 const shown = ref(SHOW_STEP)
 const shownTiles = computed(() => tiles.value.slice(0, shown.value))
 const doneTiles = computed(() => tiles.value.filter((t) => t.state === 'done'))
-const waiting = computed(() => jobs.value.filter((j) => OPEN.includes(j.state)).length)
-const waitingPictures = computed(() => jobs.value.reduce((n, j) => n + (OPEN.includes(j.state) ? j.count || 1 : 0), 0))
+const waiting = computed(() => seenJobs.value.filter((j) => OPEN.includes(j.state)).length)
+const waitingPictures = computed(() => seenJobs.value.reduce((n, j) => n + (OPEN.includes(j.state) ? j.count || 1 : 0), 0))
+const waitingElsewhere = computed(() => jobs.value.reduce((n, j) => n + (OPEN.includes(j.state) && !seen(j) ? j.count || 1 : 0), 0))
+const busyTabs = computed(() => new Set(jobs.value.filter((j) => OPEN.includes(j.state)).map((j) => j.tab)))
 const progress = computed(() => {
   const p = app.comfy?.progress
   return p?.max ? (100 * p.value) / p.max : 0
@@ -462,7 +482,17 @@ const resultsEl = ref(null)
 const viewing = ref(-1)
 const show = (t) => { viewing.value = doneTiles.value.indexOf(t) }
 async function cancelAll() {
-  try { await cancelMany(jobs.value.filter((x) => OPEN.includes(x.state))) } catch (e) { app.toast(e.message, 'error') }
+  try { await cancelMany(seenJobs.value.filter((x) => OPEN.includes(x.state))) } catch (e) { app.toast(e.message, 'error') }
+}
+/** Clears the finished results on show (this tab's, or every tab's); jobs still running stay. */
+function clear() {
+  jobs.value = jobs.value.filter((j) => OPEN.includes(j.state) || !seen(j))
+  saveJobs()
+}
+function setResults(which) {
+  tabs.results = which
+  viewing.value = -1
+  shown.value = SHOW_STEP
 }
 
 // ---- live previews: only a job's own (by prompt id), and every picture of a batch (the extension's grid) ---------------
@@ -533,7 +563,7 @@ async function onServer(file) {
 async function keep(t) {
   viewing.value = -1
   try {
-    await queue({ ...t.job.req, draft: false, quick: false, seed: t.job.seed, runs: 1 }, 'keep')
+    await queue({ ...t.job.req, draft: false, quick: false, seed: t.job.seed, runs: 1 }, 'keep', t.job.tab)
   } catch (e) { app.toast('Not started', 'error', e.message) }
 }
 async function upscale(t, scale) {
@@ -545,14 +575,15 @@ async function upscale(t, scale) {
     const w = round16((j.width || 1024) * scale)
     const h = round16((j.height || 1024) * scale)
     await queue({ ...j.req, image, mask: undefined, edit: false, controls: undefined, width: w, height: h, count: 1, runs: 1, draft: false, quick: false,
-      denoise: Number(f.upscaleDenoise), upscaler: upscaler.value || undefined, upscaled: true, seed: j.seed }, 'upscale')
+      denoise: Number(f.upscaleDenoise), upscaler: upscaler.value || undefined, upscaled: true, seed: j.seed }, 'upscale', j.tab)
     app.toast(`Upscaling to ${w} × ${h}`, 'info')
   } catch (e) { app.toast('Not started', 'error', e.message) }
 }
-async function use(t, as) {
+async function use(t, as, ownTab = false) {
   viewing.value = -1
   try {
     const name = await onServer(t.file)
+    if (ownTab && tabForLoading()) app.toast('Opened in a new tab', 'info', 'The tab you were in is as you left it.')
     previews[name] = t.url
     if (as === 'reference') f.references.push(name)
     else {
@@ -572,7 +603,7 @@ watch([opts, () => route.value.query.edit, () => route.value.query.open], async 
   const path = edit || opened
   if (!o || !path || path === handedOver) return
   handedOver = path
-  if (edit) await use({ file: { view: galleryView(path) }, url: viewUrl(galleryView(path)) }, 'edit')
+  if (edit) await use({ file: { view: galleryView(path) }, url: viewUrl(galleryView(path)) }, 'edit', true)
   else await loadSettings(null, path)
   // taken: reloading the page doesn't bring it in again
   if (route.value.view === 'serene' && (route.value.query.edit || route.value.query.open)) go('serene')
@@ -620,7 +651,9 @@ function useSettings(t) {
 }
 
 // ---- Load settings: the settings a picture was made with (picture_settings.py) ---------------------------------------
-const loaded = ref(null) // {name, source, notes, undo, url, and file (from this device) or view (a gallery picture)}
+// {name, source, notes, undo, url, and file (from this device) or view (a gallery picture); from: the tab it was
+// loaded from, when it went into a tab of its own}
+const loaded = ref(null)
 const SOURCE = {
   serene: 'Made in Serene: every setting is back, seed included.',
   comfyui: 'Made in ComfyUI: read from the workflow saved in it.',
@@ -640,12 +673,14 @@ async function loadSettings(file, path = '') {
       data = await res.json().catch(() => ({}))
       if (!res.ok) throw new Error(data.error || res.statusText)
     }
-    const undo = JSON.parse(JSON.stringify(f))
+    const was = tabs.active
+    const from = tabForLoading() ? was : '' // a tab of its own, unless this one has nothing in it yet
+    const undo = copyOf(f)
     applySettings(data.settings || {})
     if (loaded.value?.url) URL.revokeObjectURL(loaded.value.url)
-    const from = path ? { name: path.split('/').pop(), view: galleryView(path), url: api.url('gallery/thumb', { path }) }
+    const picture = path ? { name: path.split('/').pop(), view: galleryView(path), url: api.url('gallery/thumb', { path }) }
       : { name: file.name || 'the picture', file, url: URL.createObjectURL(file) }
-    loaded.value = { ...from, source: data.source, notes: data.notes || [], undo }
+    loaded.value = { ...picture, source: data.source, notes: data.notes || [], undo, from }
   } catch (e) {
     app.toast('No settings read', 'error', e.message)
   } finally {
@@ -653,8 +688,11 @@ async function loadSettings(file, path = '') {
   }
 }
 function undoLoad() {
-  Object.assign(f, loaded.value.undo)
+  const { undo, from } = loaded.value
   closeLoaded()
+  if (!from) return Object.assign(f, undo)
+  shutTab(tabs.active, false) // it had a tab of its own: that tab goes, and the one it came from is back in view
+  switchTab(from)
 }
 function closeLoaded() {
   if (loaded.value?.url) URL.revokeObjectURL(loaded.value.url)
@@ -666,6 +704,119 @@ async function startFromLoaded() {
   if (!file) return
   await setImage(file)
   open.tools = true
+}
+
+// ---- tabs: several forms side by side (lib/tabs.js) -----------------------------------------------------------------
+const kept = new Map() // tab id -> what a tab shows that isn't saved: {open, sizeFromImage, loaded}
+const closed = ref(null) // the tab just closed, for Undo: {tab, index}
+let closedTimer = null
+const titleOf = (name) => (name ? lib(name)?.name || short(name) : '')
+const labelOf = (t) => (t.id === tabs.active ? tabLabel({ name: t.name, form: f }, titleOf(f.model)) : tabLabel(t, titleOf(t.form.model)))
+/** Before the tab in view changes: its form, and what it shows, are put away. */
+function putAway() {
+  const t = tabNow()
+  if (!t) return
+  t.form = copyOf(f)
+  kept.set(t.id, { open: { ...open }, sizeFromImage: sizeFromImage.value, loaded: loaded.value })
+}
+/** Shows the tab that is now the one in view. */
+function bringIn() {
+  const t = tabNow()
+  const next = whole(t.form)
+  for (const k of Object.keys(f)) if (!(k in next)) delete f[k]
+  Object.assign(f, next)
+  const k = kept.get(t.id)
+  Object.assign(open, k?.open || sections())
+  sizeFromImage.value = !!k?.sizeFromImage
+  loaded.value = k?.loaded || null
+  viewing.value = -1
+  shown.value = SHOW_STEP
+  ensureModel()
+  if (fam.value && (!f.width || !f.height)) setAspect(f.aspect)
+}
+function switchTab(id) {
+  if (id === tabs.active || !tabs.tabs.some((t) => t.id === id)) return
+  putAway()
+  tabs.active = id
+  bringIn()
+}
+/** An empty tab, on the model in use (and the results' picture size). */
+function newTab() {
+  putAway()
+  addTab(tabs, { model: f.model, family: f.family, tile: f.tile })
+  bringIn()
+}
+/** A copy of the tab in view, next to it: the same setup for another character or another try. */
+function copyTab() {
+  putAway()
+  const from = kept.get(tabs.active)
+  const t = duplicateTab(tabs, tabs.active)
+  kept.set(t.id, { open: { ...from.open }, sizeFromImage: from.sizeFromImage, loaded: null })
+  bringIn()
+  return t
+}
+/** Where something loaded from a picture goes: the tab in view when nothing is in it yet, else a tab of its own
+ *  that starts as a copy of it (what the picture doesn't say stays as it was). True when a tab was opened. */
+function tabForLoading() {
+  if (isEmptyForm(f)) return false
+  copyTab().name = '' // named after what is loaded into it
+  return true
+}
+function shutTab(id, undo = true) {
+  putAway()
+  const k = kept.get(id)
+  if (k?.loaded?.url) URL.revokeObjectURL(k.loaded.url)
+  kept.delete(id)
+  const was = tabs.active
+  const gone = closeTab(tabs, id)
+  if (!gone) return
+  if (was === id) {
+    const t = tabNow() // the last tab closed leaves an empty one: on the same model
+    if (!t.form.model) Object.assign(t.form, { model: gone.tab.form.model, family: gone.tab.form.family, tile: gone.tab.form.tile })
+    bringIn()
+  }
+  clearTimeout(closedTimer)
+  closed.value = undo && !isEmptyForm(gone.tab.form) ? { ...gone, label: tabLabel(gone.tab, titleOf(gone.tab.form.model)) } : null
+  if (closed.value) closedTimer = setTimeout(() => (closed.value = null), 20000)
+}
+function undoClose() {
+  const back = closed.value
+  closed.value = null
+  clearTimeout(closedTimer)
+  if (!back) return
+  const spare = tabs.tabs.length === 1 && isEmptyForm(f) ? tabs.active : '' // the empty tab left when the last one was closed
+  putAway()
+  if (!restoreTab(tabs, back)) return
+  if (spare) {
+    closeTab(tabs, spare)
+    kept.delete(spare)
+  }
+  bringIn()
+}
+onUnmounted(() => clearTimeout(closedTimer))
+// a name typed over the tab (double-click); cleared, the tab is named after what is in it again
+const renaming = ref('')
+const renameText = ref('')
+function startRename(t) {
+  renameText.value = t.name || labelOf(t)
+  renaming.value = t.id
+}
+function endRename(keep) {
+  const t = tabs.tabs.find((x) => x.id === renaming.value)
+  renaming.value = ''
+  if (!keep || !t) return
+  const name = renameText.value.trim()
+  if (name !== labelOf(t)) renameTab(tabs, t.id, name)
+}
+let dragged = ''
+function dragTab(e, t) {
+  dragged = t.id
+  e.dataTransfer.effectAllowed = 'move'
+  e.dataTransfer.setData('text/plain', t.id)
+}
+function dropTab(t) {
+  if (dragged) moveTab(tabs, dragged, t.id)
+  dragged = ''
 }
 
 // ---- turbo's Download now: the run's pictures as one zip, or the ones since the last download from this browser -------
@@ -765,6 +916,32 @@ async function setHighvram(on) {
   <div class="lg:flex lg:h-full lg:min-h-0">
     <!-- Settings ============================================================================================ -->
     <aside class="flex flex-col lg:w-[420px] lg:shrink-0 lg:border-r lg:border-stroke lg:bg-panel">
+      <!-- Tabs: several setups side by side, each a whole form of its own ---------------------------------------- -->
+      <div class="flex items-center gap-1 border-b border-stroke px-3 py-2">
+        <div class="flex min-w-0 flex-1 gap-0.5 overflow-x-auto rounded-lg border border-subtle bg-card p-0.5 [scrollbar-width:none]" role="tablist" aria-label="Setups">
+          <div v-for="t in tabs.tabs" :key="t.id" role="tab" tabindex="0" :aria-selected="t.id === tabs.active" draggable="true"
+               class="group/tab flex h-7 max-w-44 shrink-0 cursor-pointer items-center gap-1 rounded-md pl-2.5 pr-1 text-xs"
+               :class="t.id === tabs.active ? 'bg-selected font-medium text-fg' : 'text-fg2 hover:bg-hover hover:text-fg'"
+               :title="`${labelOf(t)} · double-click to rename, drag to move`"
+               @click="switchTab(t.id)" @keydown.enter.self="switchTab(t.id)" @keydown.space.self.prevent="switchTab(t.id)" @dblclick="startRename(t)"
+               @dragstart="dragTab($event, t)" @dragover.prevent @drop.prevent="dropTab(t)">
+            <LoaderCircle v-if="busyTabs.has(t.id)" class="size-3 shrink-0 animate-spin text-primary-hover" aria-label="Making pictures" />
+            <input v-if="renaming === t.id" v-model="renameText" maxlength="40" aria-label="Tab name" class="h-5 w-28 rounded border border-primary bg-panel px-1 text-xs font-normal text-fg outline-none"
+                   @vue:mounted="({ el }) => { el.focus(); el.select() }" @click.stop @dblclick.stop @keydown.enter.prevent="endRename(true)" @keydown.esc.stop="endRename(false)" @blur="endRename(true)" />
+            <span v-else class="truncate">{{ labelOf(t) }}</span>
+            <button class="shrink-0 rounded p-0.5 text-fg2 hover:bg-hover hover:text-fg focus-visible:opacity-100"
+                    :class="t.id !== tabs.active && 'opacity-0 group-hover/tab:opacity-100'" :aria-label="`Close ${labelOf(t)}`" title="Close this tab" @click.stop="shutTab(t.id)">
+              <X class="size-3" />
+            </button>
+          </div>
+        </div>
+        <button class="flex size-7 shrink-0 items-center justify-center rounded-md text-fg2 hover:bg-hover hover:text-fg" aria-label="New tab" title="New tab: an empty setup on this model" @click="newTab"><Plus class="size-4" /></button>
+        <button class="flex size-7 shrink-0 items-center justify-center rounded-md text-fg2 hover:bg-hover hover:text-fg" aria-label="Duplicate this tab" title="Duplicate this tab: the same setup, to change for another character or another try" @click="copyTab"><Copy class="size-3.5" /></button>
+      </div>
+      <p v-if="closed" class="flex items-center gap-2 border-b border-stroke px-4 py-1.5 text-xs text-fg2" role="status">
+        <span class="min-w-0 flex-1 truncate">Closed “{{ closed.label }}”</span>
+        <Btn size="sm" variant="ghost" @click="undoClose"><Undo2 class="size-3.5" /> Undo</Btn>
+      </p>
       <div class="min-h-0 flex-1 space-y-5 px-4 pb-6 pt-4 lg:overflow-y-auto">
         <header class="flex items-center gap-3">
           <div class="flex size-9 items-center justify-center rounded-lg bg-primary-soft text-primary-hover"><Feather class="size-[18px]" /></div>
@@ -788,7 +965,7 @@ async function setHighvram(on) {
               <p class="min-w-0 flex-1 truncate font-medium">Settings from {{ loaded.name }}</p>
               <button class="rounded p-0.5 text-fg2 hover:bg-hover hover:text-fg" aria-label="Close" @click="closeLoaded"><X class="size-3.5" /></button>
             </div>
-            <p class="text-fg2">{{ SOURCE[loaded.source] || 'Read from the picture.' }}</p>
+            <p class="text-fg2">{{ SOURCE[loaded.source] || 'Read from the picture.' }}<template v-if="loaded.from"> Opened in a tab of its own.</template></p>
             <p v-for="n in loaded.notes" :key="n" class="mt-0.5 text-warn">{{ n }}</p>
             <div class="mt-1.5 flex flex-wrap gap-1.5">
               <Btn v-if="canImage" size="sm" @click="startFromLoaded"><ImagePlus class="size-3.5" /> Start from this picture too</Btn>
@@ -1294,8 +1471,13 @@ async function setHighvram(on) {
         <h2 class="text-sm font-medium">Results</h2>
         <span v-if="doneTiles.length" class="text-xs text-muted tabular">{{ doneTiles.length }}</span>
         <Tag v-if="waiting" tone="primary"><LoaderCircle class="size-3 animate-spin" /> {{ waitingPictures }} to make</Tag>
+        <span v-if="waitingElsewhere" class="text-xs text-muted tabular">{{ waitingElsewhere }} more in other tabs</span>
         <div class="ml-auto flex items-center gap-1">
-          <Btn v-if="waiting" size="sm" variant="ghost" @click="cancelAll"><Square class="size-3.5" /> Stop all</Btn>
+          <Btn v-if="waiting" size="sm" variant="ghost" :title="tabs.results === 'all' ? 'Stops every job' : 'Stops this tab\'s jobs'" @click="cancelAll"><Square class="size-3.5" /> Stop all</Btn>
+          <div v-if="tabs.tabs.length > 1 || tabs.results === 'all'" class="flex rounded-md border border-subtle bg-card p-0.5" role="group" aria-label="Whose results">
+            <button v-for="[which, label] in [['tab', 'This tab'], ['all', 'All']]" :key="which" class="h-6 rounded px-2 text-[11px] font-medium"
+                    :class="tabs.results === which ? 'bg-selected text-fg' : 'text-fg2 hover:text-fg'" :aria-pressed="tabs.results === which" @click="setResults(which)">{{ label }}</button>
+          </div>
           <div class="flex rounded-md border border-subtle bg-card p-0.5" role="group" aria-label="Picture size">
             <button v-for="s in ['s', 'm', 'l']" :key="s" class="h-6 w-7 rounded text-[11px] font-medium uppercase" :class="f.tile === s ? 'bg-selected text-fg' : 'text-fg2 hover:text-fg'" :aria-pressed="f.tile === s" @click="f.tile = s">{{ s }}</button>
           </div>
