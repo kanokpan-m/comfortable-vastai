@@ -3,8 +3,12 @@
 // changing a character (LoRA tags in their LoRA's colour, struck through when they will be left out;
 // group markers and switched-off groups dimmed). Autocomplete from the Danbooru list and the LoRAs' own
 // tags while typing; the groups (<name lines) are listed under it, each with a switch.
-import { computed, nextTick, ref, watch } from 'vue'
-import { highlight, groupsOf, suggest, wordAt, shortCount, CATEGORY } from '../lib/prompt'
+//
+// The text behind is one piece, painted (lib/paint.js), so it wraps where the textarea's does. A browser
+// without that API gets it cut into a span per run, which can wrap a long line one word early.
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { highlight, paintRanges, groupsOf, suggest, wordAt, shortCount, CATEGORY } from '../lib/prompt'
+import { canPaint, painter } from '../lib/paint'
 
 const text = defineModel({ type: String, default: '' })
 const off = defineModel('off', { type: Array, default: () => [] })
@@ -21,9 +25,46 @@ const props = defineProps({
 
 const area = ref(null)
 const back = ref(null)
-const lines = computed(() => highlight(text.value, { off: off.value, marks: props.marks }))
+const ink = ref(null)
+const lines = computed(() => (canPaint ? [] : highlight(text.value, { off: off.value, marks: props.marks })))
 const groups = computed(() => groupsOf(text.value))
 const sync = () => { if (back.value && area.value) back.value.scrollTop = area.value.scrollTop }
+// A textarea's own value has "\n" line ends only: text set from elsewhere with "\r\n" would count the caret differently.
+watch(text, (v) => { if (v && v.includes('\r')) text.value = v.replace(/\r\n?/g, '\n') }, { immediate: true })
+
+// ---- paint ---------------------------------------------------------------------------------------------------
+const INK = 'var(--text-primary)'
+const COLOR = /^[#\w\s(),.%-]+$/ // a LoRA's colour, before it goes into a style rule
+const ownPaint = canPaint ? painter() : null
+function paintCss(r) {
+  const m = r.mark >= 0 ? props.marks[r.mark] : null
+  const color = r.kind === 'header' ? 'var(--primary-hover)' : r.kind === 'sep' ? 'var(--text-muted)' : INK
+  let css = ''
+  if (r.off) css += `color:color-mix(in srgb, ${color} 45%, transparent);text-decoration:line-through;`
+  else if (color !== INK) css += `color:${color};`
+  if (m && COLOR.test(m.color)) {
+    css += `background-color:color-mix(in srgb, ${m.color} ${r.off ? 12 : 26}%, transparent);`
+    if (!r.off) css += `text-decoration:underline;text-decoration-color:${m.color};text-decoration-thickness:2px;text-underline-offset:3px;`
+  }
+  return css
+}
+function repaint() {
+  ownPaint?.paint(ink.value?.firstChild, paintRanges(text.value, { off: off.value, marks: props.marks }).map((r) => ({ start: r.start, end: r.end, css: paintCss(r) })))
+  sync()
+}
+// after the text behind is redrawn; the box changing size (its handle, the column's width) moves the text too
+watch([text, off, () => props.marks], repaint, { flush: 'post' })
+let resized = null
+onMounted(() => {
+  repaint()
+  if (typeof ResizeObserver === 'undefined') return
+  resized = new ResizeObserver(sync)
+  resized.observe(area.value)
+})
+onBeforeUnmount(() => {
+  ownPaint?.clear()
+  resized?.disconnect()
+})
 
 function runStyle(r) {
   const m = r.mark >= 0 ? props.marks[r.mark] : null
@@ -74,7 +115,6 @@ function onKey(e) {
   else if (e.key === 'Enter' || e.key === 'Tab') { accept(); e.preventDefault() }
   else if (e.key === 'Escape') { menu.value = []; e.preventDefault(); e.stopPropagation() }
 }
-watch(text, () => nextTick(sync))
 const CAT_COLOR = { 0: 'var(--primary)', 1: '#e5484d', 3: '#a855f7', 4: '#30a46c', 5: '#f5a524' }
 
 // ---- groups ------------------------------------------------------------------------------------------------
@@ -92,10 +132,12 @@ watch(groups, (g) => {
 <template>
   <div>
     <div class="relative rounded-xl border border-subtle bg-card focus-within:border-primary">
-      <!-- the same text, drawn behind: must match the textarea's font, padding and wrapping exactly -->
+      <!-- the same text, drawn behind: must match the textarea's font, padding and wrapping exactly. The <br> ends it
+           as a textarea ends its own text: a last line that is empty still takes a row. -->
       <div ref="back" aria-hidden="true"
            class="pointer-events-none absolute inset-0 overflow-hidden whitespace-pre-wrap break-words px-3 py-2 text-sm leading-relaxed text-fg [overflow-wrap:anywhere] [scrollbar-gutter:stable]">
-        <template v-for="(runs, i) in lines" :key="i"><span v-for="(r, j) in runs" :key="j" :class="runClass(r)" :style="runStyle(r)">{{ r.text }}</span>{{ i < lines.length - 1 ? '\n' : '​' }}</template>
+        <template v-if="canPaint"><span ref="ink">{{ text }}</span><br></template>
+        <template v-else><template v-for="(runs, i) in lines" :key="i"><span v-for="(r, j) in runs" :key="j" :class="runClass(r)" :style="runStyle(r)">{{ r.text }}</span>{{ i < lines.length - 1 ? '\n' : '​' }}</template></template>
       </div>
       <textarea ref="area" v-model="text" :rows="rows" :placeholder="placeholder" :aria-label="label" spellcheck="false"
                 class="relative block w-full resize-y overflow-y-auto whitespace-pre-wrap break-words rounded-xl bg-transparent px-3 py-2 text-sm leading-relaxed text-transparent caret-[var(--text-primary)] outline-none [overflow-wrap:anywhere] [scrollbar-gutter:stable] placeholder:text-muted selection:bg-[color-mix(in_srgb,var(--primary)_30%,transparent)] selection:text-transparent"

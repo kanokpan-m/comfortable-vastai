@@ -4,11 +4,12 @@ import { onKeyStroke } from '@vueuse/core'
 import {
   Feather, ImagePlus, X, Plus, ChevronDown, LoaderCircle, Square, Download, Layers, SlidersHorizontal, CircleAlert, Shuffle,
   Brush, Spline, Images, PencilLine, GraduationCap, Gauge, Trash2, Eye, Sparkles, Maximize2, Check, LayoutGrid, ChevronRight, Zap,
-  ScanFace, ImageUp, Tags, Dices, Undo2,
+  ScanFace, ImageUp, Tags, Dices, Undo2, Copy, Wand2,
 } from '@lucide/vue'
 import { api } from '../lib/api'
-import { go } from '../lib/route'
-import { useApp } from '../stores/app'
+import { go, route } from '../lib/route'
+import { ACTIVE, useApp } from '../stores/app'
+import { bytes } from '../lib/format'
 import { OPEN, useJobs, uploadPicture, viewUrl, inputUrl } from '../lib/jobs'
 import TagPresets from '../components/TagPresets.vue'
 import SereneVariety from '../components/SereneVariety.vue'
@@ -25,6 +26,9 @@ import PromptBox from '../components/PromptBox.vue'
 import LoraCardDialog from '../components/LoraCardDialog.vue'
 import { cardOf, cardPicture, isIn, putIn, shared, takeOut } from '../lib/loraCards'
 import { effectivePrompt, parseTagList, promptText, splitTags, tagKey } from '../lib/prompt'
+import { openRetouch } from '../lib/retouch'
+import { fillIn, firstTry, heldInstalls, installRow, installSize, notShown, stillMissing } from '../lib/missing'
+import { openTabs, addTab, duplicateTab, closeTab, restoreTab, renameTab, moveTab, tabLabel, isEmptyForm } from '../lib/tabs'
 
 // One screen for every image model: settings on the left, pictures on the right. Pick a model, type,
 // press Generate (or Ideate for quick drafts to choose from), then Keep or Upscale the ones you like.
@@ -45,10 +49,11 @@ async function load() {
 onMounted(load)
 watch(() => app.models, () => { if (opts.value) api.get('serene').then((o) => (opts.value = o)).catch(() => {}) })
 
-// ---- the form, remembered between visits -----------------------------------------------------------------
-const KEY = 'comfortable-serene'
+// ---- the form, remembered between visits: one per tab (lib/tabs.js), `f` being the tab in view ---------------------
+const KEY = 'comfortable-serene' // the one form saved before there were tabs: it becomes the first tab
+const TABS_KEY = 'comfortable-serene-tabs'
 const blank = () => ({
-  model: '', family: '', edit: false, prompt: '', negative: '', aspect: '3:4', width: 0, height: 0, count: 1, fast: false, draft: false,
+  model: '', family: '', edit: false, prompt: '', negative: '', aspect: '3:4', width: 0, height: 0, customSize: false, count: 1, fast: false, draft: false,
   loras: [], vae: '', steps: null, cfg: null, sampler: '', scheduler: '', seed: 0, randomSeed: true,
   image: '', mask: '', denoise: 0.6, controls: [], references: [], referenceStrength: 0.8, replace: false,
   ideas: 6, upscaler: '', upscaleDenoise: 0.35, tile: 'm', v: 2, groupsOff: [], negGroupsOff: [],
@@ -59,15 +64,26 @@ const blank = () => ({
   batch: 8, // pictures per job: a press of more is several jobs
   mods: { on: false, pools: [], seedJump: false, sweep: { param: '', from: null, to: null }, shapes: [] }, // variety across pictures
 })
-const saved = (() => { try { return JSON.parse(localStorage.getItem(KEY) || '{}') } catch { return {} } })()
-if (saved.v !== 2) saved.replace = false // pressing Generate again now queues more instead of replacing
-const f = reactive({ ...blank(), ...saved, v: 2 })
-for (const [k, v] of Object.entries(blank())) { // settings added since the form was saved: their defaults
-  if (v && typeof v === 'object' && !Array.isArray(v)) f[k] = { ...v, ...(f[k] || {}) }
+const stored = (key) => { try { return JSON.parse(localStorage.getItem(key) || 'null') } catch { return null } }
+const copyOf = (x) => JSON.parse(JSON.stringify(x))
+/** A saved form made whole, as its own copy: settings added since it was saved get their defaults. */
+function whole(form) {
+  const b = blank()
+  const out = { ...b, ...copyOf(form || {}), v: 2 }
+  if (form?.v !== 2) out.replace = false // pressing Generate again now queues more instead of replacing
+  for (const [k, v] of Object.entries(b)) if (v && typeof v === 'object' && !Array.isArray(v)) out[k] = { ...v, ...(out[k] || {}) }
+  return out
 }
-watch(f, () => { try { localStorage.setItem(KEY, JSON.stringify(f)) } catch { /* private mode */ } }, { deep: true })
-const open = reactive({ negative: false, tools: !!(f.image || f.controls.length || f.references.length), advanced: false, turbo: false,
+const tabs = reactive(openTabs(stored(TABS_KEY), stored(KEY)))
+const tabNow = () => tabs.tabs.find((t) => t.id === tabs.active)
+const f = reactive(whole(tabNow().form))
+// the tab in view is saved from `f`; the others as they were left
+watch([f, tabs], () => {
+  try { localStorage.setItem(TABS_KEY, JSON.stringify({ ...tabs, tabs: tabs.tabs.map((t) => (t.id === tabs.active ? { ...t, form: f } : t)) })) } catch { /* private mode */ }
+}, { deep: true })
+const sections = () => ({ negative: false, tools: !!(f.image || f.controls.length || f.references.length), advanced: false, turbo: false,
   presets: false, variety: f.mods.on })
+const open = reactive(sections())
 const limits = computed(() => opts.value?.limits || { batch: 8, max_batch: 64, max_count: 10000 })
 const previews = reactive({}) // input name -> object URL of what was just uploaded
 
@@ -76,12 +92,13 @@ const families = computed(() => Object.fromEntries((opts.value?.families || []).
 const picked = computed(() => models.value.find((m) => m.name === f.model) || null)
 const familyId = computed(() => f.family || picked.value?.family || '')
 const fam = computed(() => families.value[familyId.value] || null)
-// First visit: the first model that is ready to run.
-watch(opts, (o) => {
-  if (!o || (f.model && models.value.some((m) => m.name === f.model))) return
+// First visit, or a tab whose model isn't on this instance: the first model that is ready to run.
+function ensureModel() {
+  if (!opts.value || (f.model && models.value.some((m) => m.name === f.model))) return
   const ready = models.value.find((m) => m.family && !families.value[m.family].missing.length) || models.value.find((m) => m.family)
   f.model = ready?.name || ''
-})
+}
+watch(opts, ensureModel)
 function pickModel(name) {
   f.model = name
   f.family = ''
@@ -89,7 +106,7 @@ function pickModel(name) {
   f.sampler = f.scheduler = ''
   if (!fam.value?.fast) f.fast = false
   if (!fam.value?.edit) f.edit = false
-  if (!sizeFromImage.value) setAspect(f.aspect)
+  if (!sizeFromImage.value && !f.customSize) setAspect(f.aspect)
 }
 function setEdit(on) {
   if (on && !fam.value?.edit) {
@@ -273,7 +290,18 @@ function sized(ratio) {
 function setAspect(a) {
   f.aspect = a
   sizeFromImage.value = false
+  f.customSize = false
   ;[f.width, f.height] = sized(ASPECTS[a] || 1)
+}
+/** A width or height typed by hand (a multiple of 16, 256 to 4096, as serene.py takes it): kept until a shape is picked. */
+function setSize(key, input) {
+  const n = Math.round(Number(input.value) / 16) * 16
+  if (n) {
+    f[key] = Math.max(256, Math.min(4096, n))
+    f.customSize = true
+    sizeFromImage.value = false
+  }
+  input.value = f[key] // what was kept, when it was rounded or refused
 }
 watch(fam, (x) => { if (x && (!f.width || !f.height)) setAspect(f.aspect) }, { immediate: true })
 
@@ -298,6 +326,7 @@ function sizeFrom(url) {
   img.onload = () => {
     ;[f.width, f.height] = sized(img.naturalWidth / img.naturalHeight)
     sizeFromImage.value = true
+    f.customSize = false
   }
   img.src = url
 }
@@ -312,7 +341,7 @@ async function setImage(file) {
 function clearImage() {
   f.image = f.mask = ''
   f.edit = false
-  setAspect(f.aspect)
+  if (sizeFromImage.value || !f.customSize) setAspect(f.aspect)
 }
 const painter = ref(false)
 const maskPreview = ref('')
@@ -328,11 +357,19 @@ async function addControl(file) {
   f.controls.push({ image: name, model: list.find((n) => /union|control/i.test(n)) || list[0] || '', preprocessor: 'canny', strength: fam.value?.control === 'controlnet' ? 0.85 : 1, end: 1 })
 }
 const controlModels = computed(() => (fam.value?.control === 'controlnet' ? opts.value?.controlnets : opts.value?.patches) || [])
+// a control loaded from a picture can come without its picture (it isn't on this instance): not used until it has one
+const usedControls = computed(() => f.controls.filter((c) => c.image))
+async function setControlPicture(c, file) {
+  if (!file) return
+  const name = await send(file, 'control')
+  if (name) c.image = name
+}
 async function addReference(file) {
   if (!file) return
   const name = await send(file, 'reference')
   if (name) f.references.push(name)
 }
+const inputView = (v) => ({ filename: String(v).split('/').pop(), subfolder: String(v).split('/').slice(0, -1).join('/'), type: 'input' })
 const canImage = computed(() => !!fam.value && (fam.value.img2img || fam.value.edit))
 const referenceLabel = computed(() => ({ krea2: 'Style reference', qwen21: 'Reference pictures (people, objects, style)', moss: 'Reference pictures', ipadapter: 'Style / character reference (IP-Adapter)' })[fam.value?.reference] || '')
 
@@ -354,7 +391,8 @@ function addDetailPass() {
 }
 
 // ---- running ------------------------------------------------------------------------------------------------------
-const { jobs, addMany, cancel, cancelMany, clear } = useJobs('comfortable-serene-jobs', 120)
+const { jobs, addMany, cancel, cancelMany, save: saveJobs } = useJobs('comfortable-serene-jobs', 120)
+for (const j of jobs.value) if (!j.tab) j.tab = tabs.active // queued before there were tabs
 const running = ref('')
 const problems = computed(() => {
   const p = []
@@ -398,7 +436,7 @@ function request() {
     seed: f.randomSeed ? undefined : Number(f.seed) || 0, edit: f.edit, modifiers: modifiers(),
   }
   if (f.image && canImage.value) Object.assign(r, { image: f.image, mask: f.mask || undefined, denoise: Number(f.denoise) })
-  if (fam.value?.control && f.controls.length) r.controls = f.controls
+  if (fam.value?.control && usedControls.value.length) r.controls = usedControls.value
   if (fam.value?.reference && f.references.length) Object.assign(r, { references: f.references, reference_strength: Number(f.referenceStrength) })
   if (detailUsed.value) {
     r.detailers = f.detailers.filter((d) => d.on !== false)
@@ -406,12 +444,12 @@ function request() {
   }
   return r
 }
-async function queue(req, kind) {
+async function queue(req, kind, tab = tabs.active) {
   const r = await api.post('serene/run', req)
   const at = Date.now()
   const list = r.jobs || r.prompt_ids.map((id, i) => ({ prompt_id: id, seed: r.seeds?.[i] ?? r.seed, count: req.count || 1 }))
   addMany(list.map((j, i) => ({
-    id: j.prompt_id, batch: at, n: i, kind, seed: j.seed, width: j.width || r.width || req.width, height: j.height || r.height || req.height,
+    id: j.prompt_id, tab, batch: at, n: i, kind, seed: j.seed, width: j.width || r.width || req.width, height: j.height || r.height || req.height,
     draft: !!r.draft, count: j.count || 1, prompt: String(j.prompt ?? req.prompt ?? '').slice(0, 120), vary: j.vary || null,
     req: { ...(j.request || req), seed: j.seed },
   })))
@@ -449,10 +487,13 @@ onKeyStroke('Enter', (e) => {
 
 // ---- results: one tile per picture, and one per job still running --------------------------------------------
 const isImage = (file) => /\.(png|jpe?g|webp|gif)$/i.test(file.filename)
+// Each job belongs to the tab it was queued from; the results show that tab's, or every tab's.
+const seen = (j) => tabs.results === 'all' || j.tab === tabs.active
+const seenJobs = computed(() => jobs.value.filter(seen))
 const tiles = computed(() => {
   const out = []
   // Newest run first; within a run, in the order it was queued (left to right).
-  const ordered = [...jobs.value].sort((a, b) => (b.batch || b.at) - (a.batch || a.at) || (a.n || 0) - (b.n || 0))
+  const ordered = [...seenJobs.value].sort((a, b) => (b.batch || b.at) - (a.batch || a.at) || (a.n || 0) - (b.n || 0))
   for (const j of ordered) {
     if (OPEN.includes(j.state)) {
       for (let i = 0; i < (j.count || 1); i++) out.push({ key: `${j.id}-${i}`, job: j, state: 'open', first: i === 0, i })
@@ -467,8 +508,10 @@ const SHOW_STEP = 240 // tiles drawn at once; a press of thousands draws more on
 const shown = ref(SHOW_STEP)
 const shownTiles = computed(() => tiles.value.slice(0, shown.value))
 const doneTiles = computed(() => tiles.value.filter((t) => t.state === 'done'))
-const waiting = computed(() => jobs.value.filter((j) => OPEN.includes(j.state)).length)
-const waitingPictures = computed(() => jobs.value.reduce((n, j) => n + (OPEN.includes(j.state) ? j.count || 1 : 0), 0))
+const waiting = computed(() => seenJobs.value.filter((j) => OPEN.includes(j.state)).length)
+const waitingPictures = computed(() => seenJobs.value.reduce((n, j) => n + (OPEN.includes(j.state) ? j.count || 1 : 0), 0))
+const waitingElsewhere = computed(() => jobs.value.reduce((n, j) => n + (OPEN.includes(j.state) && !seen(j) ? j.count || 1 : 0), 0))
+const busyTabs = computed(() => new Set(jobs.value.filter((j) => OPEN.includes(j.state)).map((j) => j.tab)))
 const progress = computed(() => {
   const p = app.comfy?.progress
   return p?.max ? (100 * p.value) / p.max : 0
@@ -481,7 +524,17 @@ const resultsEl = ref(null)
 const viewing = ref(-1)
 const show = (t) => { viewing.value = doneTiles.value.indexOf(t) }
 async function cancelAll() {
-  try { await cancelMany(jobs.value.filter((x) => OPEN.includes(x.state))) } catch (e) { app.toast(e.message, 'error') }
+  try { await cancelMany(seenJobs.value.filter((x) => OPEN.includes(x.state))) } catch (e) { app.toast(e.message, 'error') }
+}
+/** Clears the finished results on show (this tab's, or every tab's); jobs still running stay. */
+function clear() {
+  jobs.value = jobs.value.filter((j) => OPEN.includes(j.state) || !seen(j))
+  saveJobs()
+}
+function setResults(which) {
+  tabs.results = which
+  viewing.value = -1
+  shown.value = SHOW_STEP
 }
 
 // ---- live previews: only a job's own (by prompt id), and every picture of a batch (the extension's grid) ---------------
@@ -552,7 +605,7 @@ async function onServer(file) {
 async function keep(t) {
   viewing.value = -1
   try {
-    await queue({ ...t.job.req, draft: false, quick: false, seed: t.job.seed, runs: 1 }, 'keep')
+    await queue({ ...t.job.req, draft: false, quick: false, seed: t.job.seed, runs: 1 }, 'keep', t.job.tab)
   } catch (e) { app.toast('Not started', 'error', e.message) }
 }
 async function upscale(t, scale) {
@@ -564,14 +617,15 @@ async function upscale(t, scale) {
     const w = round16((j.width || 1024) * scale)
     const h = round16((j.height || 1024) * scale)
     await queue({ ...j.req, image, mask: undefined, edit: false, controls: undefined, width: w, height: h, count: 1, runs: 1, draft: false, quick: false,
-      denoise: Number(f.upscaleDenoise), upscaler: upscaler.value || undefined, upscaled: true, seed: j.seed }, 'upscale')
+      denoise: Number(f.upscaleDenoise), upscaler: upscaler.value || undefined, upscaled: true, seed: j.seed }, 'upscale', j.tab)
     app.toast(`Upscaling to ${w} × ${h}`, 'info')
   } catch (e) { app.toast('Not started', 'error', e.message) }
 }
-async function use(t, as) {
+async function use(t, as, ownTab = false) {
   viewing.value = -1
   try {
     const name = await onServer(t.file)
+    if (ownTab && tabForLoading()) app.toast('Opened in a new tab', 'info', 'The tab you were in is as you left it.')
     previews[name] = t.url
     if (as === 'reference') f.references.push(name)
     else {
@@ -583,6 +637,19 @@ async function use(t, as) {
     open.tools = true
   } catch (e) { app.toast(e.message, 'error') }
 }
+// The gallery's hand-overs. "Edit with Serene" (#/serene?edit=<a gallery path>) takes that picture like a result's
+// "Edit this"; "Open in Serene" (#/serene?open=<a gallery path>) loads the settings it was made with, to make it again.
+const galleryView = (path) => { const parts = String(path).split('/'); return { filename: parts.pop(), subfolder: parts.join('/'), type: 'output' } }
+let handedOver = ''
+watch([opts, () => route.value.query.edit, () => route.value.query.open], async ([o, edit, opened]) => {
+  const path = edit || opened
+  if (!o || !path || path === handedOver) return
+  handedOver = path
+  if (edit) await use({ file: { view: galleryView(path) }, url: viewUrl(galleryView(path)) }, 'edit', true)
+  else await loadSettings(null, path)
+  // taken: reloading the page doesn't bring it in again
+  if (route.value.view === 'serene' && (route.value.query.edit || route.value.query.open)) go('serene')
+}, { immediate: true })
 /** Puts a request's settings in the form: a result's (Use its settings) or a picture's (Load settings). */
 function applySettings(r, { size = true } = {}) {
   const typed = r.source || {}
@@ -601,12 +668,22 @@ function applySettings(r, { size = true } = {}) {
     f.detailOn = r.detailers.length > 0
     if (r.detailers.length) f.detailers = r.detailers.map((d) => ({ detector: d.detector || '', denoise: d.denoise ?? 0.4, prompt: d.prompt || '', on: true }))
   }
+  if (Array.isArray(r.controls) && r.controls.length) { // its ControlNets: a model or picture that isn't here is chosen again
+    f.controls = r.controls.map((c) => ({
+      image: c.image || '', model: known(c.model, controlModels.value), preprocessor: known(c.preprocessor, opts.value?.preprocessors) || 'none',
+      strength: c.strength ?? (fam.value?.control === 'controlnet' ? 0.85 : 1), start: c.start ?? 0, end: c.end ?? 1,
+      ...(c.low != null && { low: c.low }), ...(c.high != null && { high: c.high }),
+    }))
+    open.tools = true
+  }
   if (size && r.width && r.height) {
     f.width = round16(r.width)
     f.height = round16(r.height)
     sizeFromImage.value = false
     const ratio = r.width / r.height
     f.aspect = Object.keys(ASPECTS).reduce((best, a) => (Math.abs(ASPECTS[a] - ratio) < Math.abs(ASPECTS[best] - ratio) ? a : best), '1:1')
+    const [w, h] = sized(ASPECTS[f.aspect])
+    f.customSize = w !== f.width || h !== f.height // its own size, not the shape's: kept when the model changes
   }
 }
 function useSettings(t) {
@@ -616,25 +693,41 @@ function useSettings(t) {
 }
 
 // ---- Load settings: the settings a picture was made with (picture_settings.py) ---------------------------------------
-const loaded = ref(null) // {name, source, notes, undo, file, url}
+// {name, source, notes, undo, url, and file (from this device) or view (a gallery picture); from: the tab it was
+// loaded from, when it went into a tab of its own}
+const loaded = ref(null)
 const SOURCE = {
   serene: 'Made in Serene: every setting is back, seed included.',
   comfyui: 'Made in ComfyUI: read from the workflow saved in it.',
   a1111: 'Made in A1111, Forge or Civitai: read from its parameters.',
 }
-async function loadSettings(file) {
-  if (!file) return
+async function readSettings(file, path) {
+  if (path) return api.post('serene/settings', { path })
+  const fd = new FormData()
+  fd.append('file', file, file.name || 'picture.png')
+  const res = await fetch(api.url('serene/settings'), { method: 'POST', body: fd })
+  const data = await res.json().catch(() => ({}))
+  if (!res.ok) throw new Error(data.error || res.statusText)
+  return data
+}
+/** From a picture on this device (`file`), or one in the gallery (`path`: read on the instance, nothing is sent up). */
+async function loadSettings(file, path = '') {
+  if (!file && !path) return
   busy.value = 'settings'
   try {
-    const fd = new FormData()
-    fd.append('file', file, file.name || 'picture.png')
-    const res = await fetch(api.url('serene/settings'), { method: 'POST', body: fd })
-    const data = await res.json().catch(() => ({}))
-    if (!res.ok) throw new Error(data.error || res.statusText)
-    const undo = JSON.parse(JSON.stringify(f))
+    const data = await readSettings(file, path)
+    const was = tabs.active
+    const from = tabForLoading() ? was : '' // a tab of its own, unless this one has nothing in it yet
+    const undo = copyOf(f)
     applySettings(data.settings || {})
     if (loaded.value?.url) URL.revokeObjectURL(loaded.value.url)
-    loaded.value = { name: file.name || 'the picture', source: data.source, notes: data.notes || [], undo, file, url: URL.createObjectURL(file) }
+    const picture = path ? { name: path.split('/').pop(), view: galleryView(path), url: api.url('gallery/thumb', { path }) }
+      : { name: file.name || 'the picture', file, url: URL.createObjectURL(file) }
+    loaded.value = { ...picture, path, source: data.source, notes: data.notes || [], undo, from, install: null }
+    if (data.missing?.length) {
+      loaded.value.install = { state: 'looking', files: [], error: '', missing: data.missing, first: firstTry(data.settings || {}, f), want: data.settings || {} }
+      findMissing(loaded.value)
+    }
   } catch (e) {
     app.toast('No settings read', 'error', e.message)
   } finally {
@@ -642,18 +735,236 @@ async function loadSettings(file) {
   }
 }
 function undoLoad() {
-  Object.assign(f, loaded.value.undo)
+  const { undo, from } = loaded.value
   closeLoaded()
+  if (!from) return Object.assign(f, undo)
+  shutTab(tabs.active, false) // it had a tab of its own: that tab goes, and the one it came from is back in view
+  switchTab(from)
 }
 function closeLoaded() {
   if (loaded.value?.url) URL.revokeObjectURL(loaded.value.url)
   loaded.value = null
 }
+
+// ---- Install missing: the files a loaded picture needs and this instance lacks (picture_models.py, lib/missing.js) --
+// loaded.install = {state: looking | ready | installing | filling, files: [a file to get, with its task and `on`],
+//   missing: what the picture said, first: what could be filled in at once, want: its settings, error, free}
+/** Where each can be downloaded. Nothing is downloaded until Install is pressed. */
+async function findMissing(rec) {
+  const it = rec.install
+  Object.assign(it, { state: 'looking', error: '' })
+  try {
+    const r = await api.post('serene/settings/missing', { missing: it.missing, fast: !!it.want.fast, references: !!it.want.references?.length })
+    it.files = r.files.map((x) => ({ ...x, on: x.status === 'found', task: '', error: '' }))
+    it.free = r.disk_free
+    it.indexing = !!r.still_indexing
+  } catch (e) {
+    it.error = e.message
+  }
+  it.state = 'ready'
+}
+async function installMissing() {
+  const it = loaded.value?.install
+  const files = it?.files.filter((x) => x.on && x.fix) || []
+  if (!files.length) return
+  for (const x of files) Object.assign(x, { task: '', error: '' })
+  Object.assign(it, { state: 'installing', error: '' })
+  const errors = []
+  await Promise.all(files.map(async (x) => { // one request each: which download is whose is then certain
+    try {
+      const r = await api.post('fix/apply', { models: [{ name: x.name, filename: x.name, category: x.category, fix: x.fix }] })
+      if (r.errors?.length) throw new Error(r.errors[0].error)
+      const t = r.tasks[0]
+      if (!app.downloads[t.id]) app.downloads[t.id] = t
+      x.task = t.id
+    } catch (e) {
+      x.error = e.message
+      errors.push(e.message)
+    }
+  }))
+  if (errors.length === files.length) Object.assign(it, { state: 'ready', error: errors[0] })
+}
+/** The downloads are over (done, failed or cancelled): the picture is read again and what was missing is filled in.
+ *  What was typed or changed meanwhile stays. */
+async function fillMissing(rec) {
+  const it = rec.install
+  it.state = 'filling'
+  for (const x of it.files) {
+    const t = x.task && app.downloads[x.task]
+    if (t && (t.status === 'failed' || t.status === 'cancelled')) x.error = t.error || 'The download was cancelled.'
+  }
+  try {
+    const [o, data] = await Promise.all([api.get('serene'), readSettings(rec.file, rec.path)])
+    if (gone || loaded.value !== rec) return (it.state = 'installing') // another tab or screen came into view: again when this one is back
+    opts.value = o
+    const model = it.files.find((x) => x.kind === 'model')
+    const n = fillIn(f, data.settings || {}, it.first, { models: models.value, families: families.value, family: model?.family, title: (name) => lib(name)?.name || short(name) })
+    it.first = firstTry(data.settings || {}, f, it.first)
+    rec.notes = data.notes || []
+    it.missing = data.missing || []
+    it.files = stillMissing(it.files, it.missing)
+    if (!it.files.length) {
+      rec.install = null
+      app.toast('Everything the picture needs is installed', 'success', 'Its settings are filled in.')
+    } else {
+      it.state = 'ready'
+      if (n) app.toast('Filled in what was installed', 'success')
+    }
+  } catch (e) {
+    Object.assign(it, { state: 'ready', error: `Installed, but the picture couldn't be read again: ${e.message}. Load it once more.` })
+  }
+}
+/** Reads the picture again (files may have been installed another way) and looks for what is still missing. */
+async function lookAgain(rec) {
+  await fillMissing(rec)
+  if (rec.install?.state === 'ready' && !rec.install.error) findMissing(rec)
+}
+const installRows = computed(() => (loaded.value?.install?.files || []).map((x) => installRow(x, app.downloads[x.task], ACTIVE)))
+const installPicked = computed(() => installSize(loaded.value?.install?.files || [], loaded.value?.install?.free))
+const loadedNotes = computed(() => (loaded.value ? notShown(loaded.value.notes, loaded.value.install) : []))
+const installsOver = computed(() => {
+  const it = loaded.value?.install
+  if (it?.state !== 'installing') return false
+  const tasks = it.files.filter((x) => x.task)
+  return tasks.length > 0 && it.files.every((x) => !x.on || x.task || x.error) && tasks.every((x) => !ACTIVE.has(app.downloads[x.task]?.status))
+})
+watch([installsOver, loaded], ([over]) => { if (over) fillMissing(loaded.value) })
+async function searchMissing(x) {
+  const { q } = await api.get('fix/search-hint', { filename: x.name }).catch(() => ({ q: x.name }))
+  go('discover', { q, source: 'civitai' })
+}
 async function startFromLoaded() {
-  const file = loaded.value?.file
+  const { file, view } = loaded.value || {}
+  if (view) return use({ file: { view }, url: viewUrl(view) }, 'image') // a gallery picture: copied on the instance
   if (!file) return
   await setImage(file)
   open.tools = true
+}
+
+// ---- tabs: several forms side by side (lib/tabs.js) -----------------------------------------------------------------
+const kept = new Map() // tab id -> what a tab shows that isn't saved: {open, sizeFromImage, loaded}
+const closed = ref(null) // the tab just closed, for Undo: {tab, index}
+// a picture whose files are still missing or downloading is kept while another screen is open (lib/missing.js)
+for (const [id, rec] of heldInstalls) {
+  if (id === tabs.active) loaded.value = rec
+  else if (tabs.tabs.some((t) => t.id === id)) kept.set(id, { open: sections(), sizeFromImage: false, loaded: rec })
+}
+heldInstalls.clear()
+let gone = false
+onUnmounted(() => {
+  gone = true
+  for (const [id, rec] of [[tabs.active, loaded.value], ...[...kept].filter(([k]) => k !== tabs.active).map(([k, v]) => [k, v.loaded])]) {
+    if (rec?.install) heldInstalls.set(id, rec)
+  }
+})
+let closedTimer = null
+const titleOf = (name) => (name ? lib(name)?.name || short(name) : '')
+const labelOf = (t) => (t.id === tabs.active ? tabLabel({ name: t.name, form: f }, titleOf(f.model)) : tabLabel(t, titleOf(t.form.model)))
+/** Before the tab in view changes: its form, and what it shows, are put away. */
+function putAway() {
+  const t = tabNow()
+  if (!t) return
+  t.form = copyOf(f)
+  kept.set(t.id, { open: { ...open }, sizeFromImage: sizeFromImage.value, loaded: loaded.value })
+}
+/** Shows the tab that is now the one in view. */
+function bringIn() {
+  const t = tabNow()
+  const next = whole(t.form)
+  for (const k of Object.keys(f)) if (!(k in next)) delete f[k]
+  Object.assign(f, next)
+  const k = kept.get(t.id)
+  Object.assign(open, k?.open || sections())
+  sizeFromImage.value = !!k?.sizeFromImage
+  loaded.value = k?.loaded || null
+  viewing.value = -1
+  shown.value = SHOW_STEP
+  ensureModel()
+  if (fam.value && (!f.width || !f.height)) setAspect(f.aspect)
+}
+function switchTab(id) {
+  if (id === tabs.active || !tabs.tabs.some((t) => t.id === id)) return
+  putAway()
+  tabs.active = id
+  bringIn()
+}
+/** An empty tab, on the model in use (and the results' picture size). */
+function newTab() {
+  putAway()
+  addTab(tabs, { model: f.model, family: f.family, tile: f.tile })
+  bringIn()
+}
+/** A copy of the tab in view, next to it: the same setup for another character or another try. */
+function copyTab() {
+  putAway()
+  const from = kept.get(tabs.active)
+  const t = duplicateTab(tabs, tabs.active)
+  kept.set(t.id, { open: { ...from.open }, sizeFromImage: from.sizeFromImage, loaded: null })
+  bringIn()
+  return t
+}
+/** Where something loaded from a picture goes: the tab in view when nothing is in it yet, else a tab of its own
+ *  that starts as a copy of it (what the picture doesn't say stays as it was). True when a tab was opened. */
+function tabForLoading() {
+  if (isEmptyForm(f)) return false
+  copyTab().name = '' // named after what is loaded into it
+  return true
+}
+function shutTab(id, undo = true) {
+  putAway()
+  const k = kept.get(id)
+  if (k?.loaded?.url) URL.revokeObjectURL(k.loaded.url)
+  kept.delete(id)
+  const was = tabs.active
+  const gone = closeTab(tabs, id)
+  if (!gone) return
+  if (was === id) {
+    const t = tabNow() // the last tab closed leaves an empty one: on the same model
+    if (!t.form.model) Object.assign(t.form, { model: gone.tab.form.model, family: gone.tab.form.family, tile: gone.tab.form.tile })
+    bringIn()
+  }
+  clearTimeout(closedTimer)
+  closed.value = undo && !isEmptyForm(gone.tab.form) ? { ...gone, label: tabLabel(gone.tab, titleOf(gone.tab.form.model)) } : null
+  if (closed.value) closedTimer = setTimeout(() => (closed.value = null), 20000)
+}
+function undoClose() {
+  const back = closed.value
+  closed.value = null
+  clearTimeout(closedTimer)
+  if (!back) return
+  const spare = tabs.tabs.length === 1 && isEmptyForm(f) ? tabs.active : '' // the empty tab left when the last one was closed
+  putAway()
+  if (!restoreTab(tabs, back)) return
+  if (spare) {
+    closeTab(tabs, spare)
+    kept.delete(spare)
+  }
+  bringIn()
+}
+onUnmounted(() => clearTimeout(closedTimer))
+// a name typed over the tab (double-click); cleared, the tab is named after what is in it again
+const renaming = ref('')
+const renameText = ref('')
+function startRename(t) {
+  renameText.value = t.name || labelOf(t)
+  renaming.value = t.id
+}
+function endRename(keep) {
+  const t = tabs.tabs.find((x) => x.id === renaming.value)
+  renaming.value = ''
+  if (!keep || !t) return
+  const name = renameText.value.trim()
+  if (name !== labelOf(t)) renameTab(tabs, t.id, name)
+}
+let dragged = ''
+function dragTab(e, t) {
+  dragged = t.id
+  e.dataTransfer.effectAllowed = 'move'
+  e.dataTransfer.setData('text/plain', t.id)
+}
+function dropTab(t) {
+  if (dragged) moveTab(tabs, dragged, t.id)
+  dragged = ''
 }
 
 // ---- turbo's Download now: the run's pictures as one zip, or the ones since the last download from this browser -------
@@ -675,6 +986,7 @@ const turboNew = computed(() => {
 })
 const tileMenu = (t) => [
   t.job.draft && { label: 'Keep (full quality)', icon: Check, onSelect: () => keep(t) },
+  !t.job.draft && { label: 'Retouch (new tab)', icon: Wand2, onSelect: () => openRetouch({ view: t.file.view }) },
   tileFam(t)?.img2img && !t.job.draft && { label: 'Upscale ×1.5', icon: Maximize2, onSelect: () => upscale(t, 1.5) },
   tileFam(t)?.img2img && !t.job.draft && { label: 'Upscale ×2', icon: Maximize2, onSelect: () => upscale(t, 2) },
   { separator: true },
@@ -754,6 +1066,32 @@ async function setHighvram(on) {
   <div class="lg:flex lg:h-full lg:min-h-0">
     <!-- Settings ============================================================================================ -->
     <aside class="flex flex-col lg:w-[420px] lg:shrink-0 lg:border-r lg:border-stroke lg:bg-panel">
+      <!-- Tabs: several setups side by side, each a whole form of its own ---------------------------------------- -->
+      <div class="flex items-center gap-1 border-b border-stroke px-3 py-2">
+        <div class="flex min-w-0 flex-1 gap-0.5 overflow-x-auto rounded-lg border border-subtle bg-card p-0.5 [scrollbar-width:none]" role="tablist" aria-label="Setups">
+          <div v-for="t in tabs.tabs" :key="t.id" role="tab" tabindex="0" :aria-selected="t.id === tabs.active" draggable="true"
+               class="group/tab flex h-7 max-w-44 shrink-0 cursor-pointer items-center gap-1 rounded-md pl-2.5 pr-1 text-xs"
+               :class="t.id === tabs.active ? 'bg-selected font-medium text-fg' : 'text-fg2 hover:bg-hover hover:text-fg'"
+               :title="`${labelOf(t)} · double-click to rename, drag to move`"
+               @click="switchTab(t.id)" @keydown.enter.self="switchTab(t.id)" @keydown.space.self.prevent="switchTab(t.id)" @dblclick="startRename(t)"
+               @dragstart="dragTab($event, t)" @dragover.prevent @drop.prevent="dropTab(t)">
+            <LoaderCircle v-if="busyTabs.has(t.id)" class="size-3 shrink-0 animate-spin text-primary-hover" aria-label="Making pictures" />
+            <input v-if="renaming === t.id" v-model="renameText" maxlength="40" aria-label="Tab name" class="h-5 w-28 rounded border border-primary bg-panel px-1 text-xs font-normal text-fg outline-none"
+                   @vue:mounted="({ el }) => { el.focus(); el.select() }" @click.stop @dblclick.stop @keydown.enter.prevent="endRename(true)" @keydown.esc.stop="endRename(false)" @blur="endRename(true)" />
+            <span v-else class="truncate">{{ labelOf(t) }}</span>
+            <button class="shrink-0 rounded p-0.5 text-fg2 hover:bg-hover hover:text-fg focus-visible:opacity-100"
+                    :class="t.id !== tabs.active && 'opacity-0 group-hover/tab:opacity-100'" :aria-label="`Close ${labelOf(t)}`" title="Close this tab" @click.stop="shutTab(t.id)">
+              <X class="size-3" />
+            </button>
+          </div>
+        </div>
+        <button class="flex size-7 shrink-0 items-center justify-center rounded-md text-fg2 hover:bg-hover hover:text-fg" aria-label="New tab" title="New tab: an empty setup on this model" @click="newTab"><Plus class="size-4" /></button>
+        <button class="flex size-7 shrink-0 items-center justify-center rounded-md text-fg2 hover:bg-hover hover:text-fg" aria-label="Duplicate this tab" title="Duplicate this tab: the same setup, to change for another character or another try" @click="copyTab"><Copy class="size-3.5" /></button>
+      </div>
+      <p v-if="closed" class="flex items-center gap-2 border-b border-stroke px-4 py-1.5 text-xs text-fg2" role="status">
+        <span class="min-w-0 flex-1 truncate">Closed “{{ closed.label }}”</span>
+        <Btn size="sm" variant="ghost" @click="undoClose"><Undo2 class="size-3.5" /> Undo</Btn>
+      </p>
       <div class="min-h-0 flex-1 space-y-5 px-4 pb-6 pt-4 lg:overflow-y-auto">
         <header class="flex items-center gap-3">
           <div class="flex size-9 items-center justify-center rounded-lg bg-primary-soft text-primary-hover"><Feather class="size-[18px]" /></div>
@@ -761,12 +1099,13 @@ async function setHighvram(on) {
             <h1 class="text-[15px] font-semibold leading-tight">Serene</h1>
             <p class="truncate text-xs text-fg2">Any model, any LoRAs, every tool</p>
           </div>
-          <label v-if="opts && models.length" class="inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-md px-2.5 text-xs font-medium text-fg2 hover:bg-hover hover:text-fg"
+          <label v-if="opts" class="inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-md px-2.5 text-xs font-medium text-fg2 hover:bg-hover hover:text-fg"
                  title="Load the settings a picture was made with: Serene, ComfyUI, A1111, Forge or Civitai pictures. You can also drop one here."
                  @dragover.prevent @drop.prevent="loadSettings($event.dataTransfer.files[0])">
             <LoaderCircle v-if="busy === 'settings'" class="size-4 animate-spin" /><ImageUp v-else class="size-4" /> From a picture
             <input type="file" class="sr-only" accept="image/png,image/jpeg,image/webp" @change="loadSettings($event.target.files[0]); $event.target.value = ''" />
           </label>
+          <Btn size="sm" variant="ghost" title="Fix or redraw parts of a finished picture, in a new tab" @click="openRetouch()"><Wand2 class="size-4" /> Retouch</Btn>
           <Btn size="sm" variant="ghost" title="Train a LoRA" @click="go('train')"><GraduationCap class="size-4" /> Train</Btn>
         </header>
 
@@ -777,8 +1116,37 @@ async function setHighvram(on) {
               <p class="min-w-0 flex-1 truncate font-medium">Settings from {{ loaded.name }}</p>
               <button class="rounded p-0.5 text-fg2 hover:bg-hover hover:text-fg" aria-label="Close" @click="closeLoaded"><X class="size-3.5" /></button>
             </div>
-            <p class="text-fg2">{{ SOURCE[loaded.source] || 'Read from the picture.' }}</p>
-            <p v-for="n in loaded.notes" :key="n" class="mt-0.5 text-warn">{{ n }}</p>
+            <p class="text-fg2">{{ loaded.install && loaded.source === 'serene' ? 'Made in Serene: its settings are back, except the files below.' : SOURCE[loaded.source] || 'Read from the picture.' }}<template v-if="loaded.from"> Opened in a tab of its own.</template></p>
+            <p v-for="n in loadedNotes" :key="n" class="mt-0.5 text-warn">{{ n }}</p>
+            <div v-if="loaded.install" class="mt-2 rounded-lg border border-subtle bg-panel p-2">
+              <p v-if="loaded.install.state === 'looking'" class="flex items-center gap-1.5 text-fg2"><LoaderCircle class="size-3.5 animate-spin" /> Finding downloads for what isn't on this instance ({{ loaded.install.missing.length }})…</p>
+              <template v-else>
+                <p class="mb-1 font-medium">Not on this instance</p>
+                <ul class="space-y-1.5">
+                  <li v-for="(r, i) in installRows" :key="r.key">
+                    <label class="flex items-start gap-2" :class="r.can && !r.busy && 'cursor-pointer'">
+                      <input v-model="loaded.install.files[i].on" type="checkbox" class="mt-0.5 size-3.5 shrink-0 accent-[var(--primary)]"
+                             :disabled="!r.can || loaded.install.state !== 'ready'" :aria-label="`Install ${r.name}`" />
+                      <span class="min-w-0 flex-1"><span class="block truncate" :title="r.title">{{ r.name }}</span><span class="block text-muted">{{ r.detail }}</span></span>
+                      <span class="shrink-0 text-fg2">{{ r.right }}</span>
+                    </label>
+                    <p v-if="r.note" class="ml-[22px] text-warn">{{ r.note }}
+                      <a v-if="r.page" class="underline" :href="r.page" target="_blank" rel="noopener">See its page</a>
+                      <button v-else-if="!r.can" class="underline" @click="searchMissing(loaded.install.files[i])">Search in Discover</button></p>
+                    <Bar v-if="r.busy" class="ml-[22px] mt-1" :value="r.percent" />
+                  </li>
+                </ul>
+                <p v-if="loaded.install.error" class="mt-1.5 text-danger-hover">{{ loaded.install.error }}</p>
+                <p v-if="!installPicked.fits" class="mt-1.5 text-warn">Not enough disk space: {{ bytes(loaded.install.free) }} free.</p>
+                <p v-if="loaded.install.state === 'installing'" class="mt-1.5 text-fg2">The settings fill in by themselves when these are done. You can use other screens meanwhile.</p>
+                <p v-else-if="loaded.install.state === 'filling'" class="mt-1.5 flex items-center gap-1.5 text-fg2"><LoaderCircle class="size-3.5 animate-spin" /> Filling in the settings…</p>
+                <div v-else class="mt-2 flex flex-wrap gap-1.5">
+                  <Btn v-if="installPicked.count" size="sm" variant="primary" :disabled="!installPicked.fits" @click="installMissing"><Download class="size-3.5" /> Install {{ installPicked.count }} missing<span v-if="installPicked.bytes" class="opacity-80">· {{ bytes(installPicked.bytes) }}</span></Btn>
+                  <Btn v-if="loaded.install.error || installRows.some((r) => !r.can)" size="sm" variant="ghost" @click="lookAgain(loaded)">Look again</Btn>
+                </div>
+                <p v-if="loaded.install.indexing && installRows.some((r) => !r.can)" class="mt-1.5 text-muted">The list of Hugging Face files is still loading on this new instance: looking again in a minute may find more.</p>
+              </template>
+            </div>
             <div class="mt-1.5 flex flex-wrap gap-1.5">
               <Btn v-if="canImage" size="sm" @click="startFromLoaded"><ImagePlus class="size-3.5" /> Start from this picture too</Btn>
               <Btn size="sm" variant="ghost" @click="undoLoad"><Undo2 class="size-3.5" /> Undo</Btn>
@@ -887,10 +1255,17 @@ async function setHighvram(on) {
           <!-- Size and speed ------------------------------------------------------------------------------------- -->
           <section v-if="!f.edit" class="space-y-2">
             <div class="flex items-center justify-between"><p class="text-xs font-medium text-fg2">Shape</p>
-              <span class="text-xs text-muted tabular">{{ f.width }} × {{ f.height }}<template v-if="sizeFromImage"> · from the picture</template></span></div>
+              <span class="flex items-center gap-1 text-xs text-muted tabular">
+                <template v-if="sizeFromImage">from the picture</template><template v-else-if="f.customSize">your size</template>
+                <input :value="f.width" type="number" min="256" max="4096" step="16" aria-label="Width" title="Width in pixels. Type any size: it is rounded to a multiple of 16."
+                       class="h-6 w-16 rounded border border-subtle bg-panel px-1 text-right text-fg tabular" @change="setSize('width', $event.target)" />
+                ×
+                <input :value="f.height" type="number" min="256" max="4096" step="16" aria-label="Height" title="Height in pixels. Type any size: it is rounded to a multiple of 16."
+                       class="h-6 w-16 rounded border border-subtle bg-panel px-1 text-right text-fg tabular" @change="setSize('height', $event.target)" />
+              </span></div>
             <div class="grid grid-cols-7 gap-1">
               <button v-for="(_, a) in ASPECTS" :key="a" class="h-8 rounded-md border text-[11px]" :disabled="sizeFromImage"
-                      :class="f.aspect === a && !sizeFromImage ? 'border-primary bg-primary-soft text-primary-hover' : 'border-subtle bg-card text-fg2 hover:text-fg disabled:opacity-40'" @click="setAspect(a)">{{ a }}</button>
+                      :class="f.aspect === a && !sizeFromImage && !f.customSize ? 'border-primary bg-primary-soft text-primary-hover' : 'border-subtle bg-card text-fg2 hover:text-fg disabled:opacity-40'" @click="setAspect(a)">{{ a }}</button>
             </div>
           </section>
           <section v-if="fam?.fast || fam?.draft" class="space-y-2 rounded-xl border border-subtle bg-card px-3 py-2.5">
@@ -995,7 +1370,7 @@ async function setHighvram(on) {
             <button class="flex w-full items-center gap-2 px-3 py-2.5 text-left text-sm font-medium" :aria-expanded="open.tools" @click="open.tools = !open.tools">
               <Brush class="size-4 text-fg2" /> <span class="flex-1">Pictures and tools</span>
               <Tag v-if="f.image && !f.edit" tone="primary">{{ f.mask ? 'inpaint' : 'start picture' }}</Tag>
-              <Tag v-if="f.controls.length && fam?.control" tone="primary">{{ f.controls.length }} control</Tag>
+              <Tag v-if="usedControls.length && fam?.control" tone="primary">{{ usedControls.length }} control</Tag>
               <Tag v-if="f.references.length && fam?.reference" tone="primary">{{ f.references.length }} ref</Tag>
               <ChevronDown class="size-4 transition-transform" :class="open.tools && 'rotate-180'" />
             </button>
@@ -1019,6 +1394,7 @@ async function setHighvram(on) {
                     <div class="flex flex-wrap gap-1.5">
                       <Btn size="sm" :variant="f.mask ? 'primary' : 'secondary'" @click="painter = true"><Brush class="size-3.5" /> {{ f.mask ? 'Repaint mask' : 'Paint a mask' }}</Btn>
                       <Btn v-if="f.mask" size="sm" variant="ghost" @click="f.mask = ''">No mask</Btn>
+                      <Btn size="sm" title="Fix parts of it at full detail in a new tab: each part is enlarged, redrawn and blended back" @click="openRetouch({ view: inputView(f.image) })"><Wand2 class="size-3.5" /> Retouch</Btn>
                       <Btn size="sm" variant="ghost" @click="clearImage"><Trash2 class="size-3.5" /> Remove</Btn>
                     </div>
                     <p class="text-[11px] text-muted">{{ f.mask ? 'Only the painted part is made again.' : 'Low: stays close to the picture. High: mostly new.' }}</p>
@@ -1031,8 +1407,13 @@ async function setHighvram(on) {
                 <p class="mb-1 flex items-center gap-1.5 text-xs font-medium text-fg2"><Spline class="size-3.5" /> ControlNet (pose, lines, edges)</p>
                 <p v-if="!fam?.control" class="text-xs text-muted">Not available for {{ fam?.label || 'this model' }}. It works with SDXL-family models, Anima and Z-Image.</p>
                 <template v-else>
-                  <div v-for="(c, i) in f.controls" :key="c.image" class="mb-2 flex gap-3 rounded-lg bg-panel p-2">
-                    <img :src="src(c.image)" alt="" class="size-16 shrink-0 rounded-md object-cover" />
+                  <div v-for="(c, i) in f.controls" :key="`${i}:${c.image}`" class="mb-2 flex gap-3 rounded-lg bg-panel p-2">
+                    <img v-if="c.image" :src="src(c.image)" alt="" class="size-16 shrink-0 rounded-md object-cover" />
+                    <label v-else class="flex size-16 shrink-0 cursor-pointer flex-col items-center justify-center gap-0.5 rounded-md border border-dashed border-subtle text-center text-[11px] leading-tight text-fg2 hover:border-border"
+                           title="This control's picture isn't on this instance. It is not used until you add one.">
+                      <ImagePlus class="size-4" /> Add its picture
+                      <input type="file" class="sr-only" accept="image/*" @change="setControlPicture(c, $event.target.files[0]); $event.target.value = ''" />
+                    </label>
                     <div class="min-w-0 flex-1 space-y-1.5 text-xs text-fg2">
                       <div class="flex gap-1">
                         <select v-model="c.model" class="h-7 min-w-0 flex-1 rounded-md border border-subtle bg-card px-1" aria-label="ControlNet model">
@@ -1280,8 +1661,13 @@ async function setHighvram(on) {
         <h2 class="text-sm font-medium">Results</h2>
         <span v-if="doneTiles.length" class="text-xs text-muted tabular">{{ doneTiles.length }}</span>
         <Tag v-if="waiting" tone="primary"><LoaderCircle class="size-3 animate-spin" /> {{ waitingPictures }} to make</Tag>
+        <span v-if="waitingElsewhere" class="text-xs text-muted tabular">{{ waitingElsewhere }} more in other tabs</span>
         <div class="ml-auto flex items-center gap-1">
-          <Btn v-if="waiting" size="sm" variant="ghost" @click="cancelAll"><Square class="size-3.5" /> Stop all</Btn>
+          <Btn v-if="waiting" size="sm" variant="ghost" :title="tabs.results === 'all' ? 'Stops every job' : 'Stops this tab\'s jobs'" @click="cancelAll"><Square class="size-3.5" /> Stop all</Btn>
+          <div v-if="tabs.tabs.length > 1 || tabs.results === 'all'" class="flex rounded-md border border-subtle bg-card p-0.5" role="group" aria-label="Whose results">
+            <button v-for="[which, label] in [['tab', 'This tab'], ['all', 'All']]" :key="which" class="h-6 rounded px-2 text-[11px] font-medium"
+                    :class="tabs.results === which ? 'bg-selected text-fg' : 'text-fg2 hover:text-fg'" :aria-pressed="tabs.results === which" @click="setResults(which)">{{ label }}</button>
+          </div>
           <div class="flex rounded-md border border-subtle bg-card p-0.5" role="group" aria-label="Picture size">
             <button v-for="s in ['s', 'm', 'l']" :key="s" class="h-6 w-7 rounded text-[11px] font-medium uppercase" :class="f.tile === s ? 'bg-selected text-fg' : 'text-fg2 hover:text-fg'" :aria-pressed="f.tile === s" @click="f.tile = s">{{ s }}</button>
           </div>
@@ -1326,6 +1712,7 @@ async function setHighvram(on) {
             <div class="absolute inset-x-0 bottom-0 flex items-center gap-1 bg-gradient-to-t from-black/70 to-transparent p-1.5 pt-6 opacity-0 transition-opacity focus-within:opacity-100 group-hover:opacity-100 max-lg:opacity-100">
               <button v-if="t.job.draft" class="flex h-7 items-center gap-1 rounded-md bg-primary px-2 text-xs font-medium text-white hover:bg-primary-hover" @click="keep(t)"><Check class="size-3.5" /> Keep</button>
               <button v-else-if="tileFam(t)?.img2img" class="flex h-7 items-center gap-1 rounded-md bg-black/60 px-2 text-xs font-medium text-white backdrop-blur hover:bg-black/80" @click="upscale(t, 1.5)"><Maximize2 class="size-3.5" /> Upscale</button>
+              <button v-if="!t.job.draft" class="flex size-7 items-center justify-center rounded-md bg-black/60 text-white backdrop-blur hover:bg-black/80" aria-label="Retouch in a new tab" title="Retouch: fix or redraw parts of it, in a new tab" @click="openRetouch({ view: t.file.view })"><Wand2 class="size-3.5" /></button>
               <span class="flex-1" />
               <span class="rounded-md bg-black/60 backdrop-blur [&_button]:text-white [&_button:hover]:bg-black/40"><Menu :items="tileMenu(t)" label="Result actions" /></span>
             </div>

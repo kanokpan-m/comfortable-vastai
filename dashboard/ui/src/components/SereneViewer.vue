@@ -2,8 +2,9 @@
 import { computed } from 'vue'
 import { DialogRoot, DialogPortal, DialogOverlay, DialogContent, DialogTitle } from 'reka-ui'
 import { onKeyStroke } from '@vueuse/core'
-import { X, ChevronLeft, ChevronRight, Download, Check, Maximize2, ImagePlus, PencilLine, Images, RotateCcw, Copy, Layers } from '@lucide/vue'
+import { X, ChevronLeft, ChevronRight, Download, Check, Maximize2, ImagePlus, PencilLine, Images, RotateCcw, Copy, Layers, Wand2 } from '@lucide/vue'
 import { useApp } from '../stores/app'
+import { openRetouch } from '../lib/retouch'
 import Btn from './ui/Btn.vue'
 import Tag from './ui/Tag.vue'
 
@@ -54,6 +55,7 @@ const KIND = { ideate: 'idea', keep: 'kept', upscale: 'upscaled', generate: '' }
               <Btn :variant="job.kind === 'upscale' ? 'secondary' : 'primary'" @click="emit('upscale', it, 1.5)"><Maximize2 class="size-4" /> Upscale ×1.5</Btn>
               <Btn @click="emit('upscale', it, 2)"><Maximize2 class="size-4" /> Upscale ×2</Btn>
             </template>
+            <Btn v-if="!job.draft" class="col-span-2" title="Fix or redraw parts of it at full detail. This picture stays as it is." @click="openRetouch({ view: it.file.view })"><Wand2 class="size-4" /> Retouch in a new tab</Btn>
             <Btn size="sm" @click="emit('use', it, 'image')"><ImagePlus class="size-3.5" /> Start from this</Btn>
             <Btn v-if="canEdit" size="sm" @click="emit('use', it, 'edit')"><PencilLine class="size-3.5" /> Edit this</Btn>
             <Btn v-if="canReference" size="sm" @click="emit('use', it, 'reference')"><Images class="size-3.5" /> Use as reference</Btn>

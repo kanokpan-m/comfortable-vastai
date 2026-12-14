@@ -1,14 +1,15 @@
 <script setup>
 import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
-import { GraduationCap, ChevronLeft, Plus, LoaderCircle, Trash2, ImagePlus, Play, Square, CircleAlert, Check, Feather, X, Package, Upload, Tags, IdCard } from '@lucide/vue'
+import { GraduationCap, ChevronLeft, Plus, LoaderCircle, Trash2, ImagePlus, Play, Square, CircleAlert, X, Package, Upload, Tags, Download, Replace } from '@lucide/vue'
 import { api } from '../lib/api'
 import { route, go } from '../lib/route'
 import { useApp } from '../stores/app'
 import { viewUrl } from '../lib/jobs'
 import Btn from '../components/ui/Btn.vue'
-import Tag from '../components/ui/Tag.vue'
 import Bar from '../components/ui/Bar.vue'
 import LoraCardDialog from '../components/LoraCardDialog.vue'
+import TrainForm from '../components/TrainForm.vue'
+import TrainRun from '../components/TrainRun.vue'
 
 // Train a LoRA from your own pictures with ComfyUI's training nodes (trainer.py): make a dataset,
 // caption it (by hand or with the auto-tagger, autotag.py), pick the model, press Train. The finished LoRA
@@ -34,8 +35,7 @@ async function loadDataset() {
   if (!name.value) return
   try {
     data.value = await api.get(`train/datasets/${name.value}`)
-    if (!run.name) run.name = name.value
-    if (!trigger.value) trigger.value = sharedFirstTag(data.value.items)
+    trigger.value = sharedFirstTag(data.value.items) || trigger.value
     pollTag()
   } catch (e) {
     app.toast(e.message, 'error')
@@ -90,16 +90,48 @@ async function removeDataset() {
 const uploading = ref('')
 const resolution = ref(1024)
 const trigger = ref('')
+// A zip streams to the instance on its own (it can be bigger than one request may be), with its progress.
+function importZip(file) {
+  return new Promise((resolve) => {
+    const xhr = new XMLHttpRequest()
+    xhr.open('POST', api.url(`train/datasets/${name.value}/import`, { resolution: resolution.value, caption: trigger.value.trim() }))
+    xhr.setRequestHeader('Content-Type', 'application/zip')
+    xhr.upload.onprogress = (e) => {
+      if (e.lengthComputable) uploading.value = e.loaded < e.total ? `${file.name} ${Math.round((100 * e.loaded) / e.total)}%` : 'Unpacking'
+    }
+    xhr.onload = () => {
+      let body = {}
+      try { body = JSON.parse(xhr.responseText || '{}') } catch { /* not JSON */ }
+      if (xhr.status >= 400) app.toast(`${file.name} was not added`, 'error', body.error || xhr.statusText)
+      else {
+        data.value = body
+        app.toast(`Added ${body.added.length} picture(s) from ${file.name}`, 'success')
+        for (const bad of body.failed || []) app.toast(`Skipped ${bad.file}`, 'error', bad.error)
+      }
+      resolve()
+    }
+    xhr.onerror = () => { app.toast('Upload failed', 'error', 'The connection dropped'); resolve() }
+    xhr.send(file)
+  })
+}
 async function addPictures(files) {
-  const list = [...(files || [])]
-  if (!list.length) return
-  // A few at a time: phones send big photos, and one request per batch keeps each upload small.
-  for (let i = 0; i < list.length; i += 4) {
-    uploading.value = `${Math.min(i + 4, list.length)} / ${list.length}`
+  const all = [...(files || [])]
+  if (!all.length) return
+  // A few at a time: phones send big photos, and one request per batch keeps each upload small. A picture's
+  // caption file travels in the same batch as the picture.
+  const stem = (f) => f.name.replace(/\.[^.]+$/, '')
+  const caps = new Map(all.filter((f) => /\.(txt|caption)$/i.test(f.name)).map((f) => [stem(f), f]))
+  const zips = all.filter((f) => /\.zip$/i.test(f.name))
+  const pics = all.filter((f) => !/\.(txt|caption|zip)$/i.test(f.name))
+  if (!pics.length && !zips.length && caps.size) return app.toast('Pick the pictures together with their caption files', 'error')
+  for (const z of zips) await importZip(z)
+  for (let i = 0; i < pics.length; i += 4) {
+    const group = pics.slice(i, i + 4)
+    uploading.value = `${Math.min(i + 4, pics.length)} / ${pics.length}`
     const fd = new FormData()
     fd.append('resolution', String(resolution.value))
     fd.append('caption', trigger.value.trim())
-    for (const file of list.slice(i, i + 4)) fd.append('file', file)
+    for (const file of [...group, ...group.map((f) => caps.get(stem(f))).filter(Boolean)]) fd.append('file', file)
     try {
       const res = await fetch(`api/train/datasets/${name.value}/pictures`, { method: 'POST', body: fd })
       const body = await res.json()
@@ -111,6 +143,7 @@ async function addPictures(files) {
       break
     }
   }
+  if (!trigger.value && data.value) trigger.value = sharedFirstTag(data.value.items)
   uploading.value = ''
   loadHome()
 }
@@ -122,6 +155,38 @@ async function captionAll(mode) {
   await api.put(`train/datasets/${name.value}/caption`, { all: true, caption: trigger.value, mode })
   await loadDataset()
 }
+// Bulk caption edits (trainer.edit_captions): add tags everywhere, or swap or remove one tag.
+const bulk = reactive({ add: '', where: 'end', find: '', replace: '' })
+async function editCaptions(kind) {
+  const body = kind === 'add' ? { add: bulk.add, where: bulk.where } : { find: bulk.find, replace: bulk.replace }
+  try {
+    const res = await api.post(`train/datasets/${name.value}/captions/edit`, body)
+    app.toast(`${res.changed} caption(s) changed`, 'success')
+    if (kind === 'add') bulk.add = ''
+    else Object.assign(bulk, { find: '', replace: '' })
+    await refreshCaptions()
+  } catch (e) {
+    app.toast(e.message, 'error')
+  }
+}
+// Checks a training would otherwise find out the hard way.
+const small = (i) => i.width && Math.min(i.width, i.height) < 512
+const checks = computed(() => {
+  const items = data.value?.items || []
+  const out = []
+  const tiny = items.filter(small).length
+  const empty = items.filter((i) => !i.caption.trim()).length
+  const trig = trigger.value.trim().toLowerCase()
+  const noTrig = trig ? items.filter((i) => i.caption && !i.caption.toLowerCase().split(',').map((t) => t.trim()).includes(trig)).length : 0
+  if (empty) out.push(`${empty} without a caption`)
+  if (noTrig) out.push(`${noTrig} without the trigger word`)
+  if (tiny) out.push(`${tiny} smaller than 512 pixels on a side (blurry in training)`)
+  return out
+})
+function downloadZip() {
+  window.location.href = api.url(`train/datasets/${name.value}/zip`)
+}
+
 async function removePicture(item) {
   await api.post(`train/datasets/${name.value}/delete`, { file: item.file })
   data.value.items = data.value.items.filter((i) => i.file !== item.file)
@@ -260,56 +325,26 @@ function openCard(r) {
   look.open = true
 }
 
-// ---- the run -----------------------------------------------------------------------------------------------------
-const run = reactive({ model: '', family: '', name: '', steps: null, rank: null, learning_rate: null, batch_size: null })
-const families = computed(() => Object.fromEntries((serene.value?.families || []).map((x) => [x.id, x])))
-const trainable = computed(() => (serene.value?.models || []).filter((m) => !m.family || families.value[m.family]?.train))
-const picked = computed(() => trainable.value.find((m) => m.name === run.model) || null)
-const familyId = computed(() => run.family || picked.value?.family || '')
-const defaults = computed(() => home.value?.defaults?.[familyId.value] || null)
-watch(trainable, (list) => { if (!run.model && list.length) run.model = (list.find((m) => m.family && !/turbo/i.test(m.name)) || list.find((m) => m.family) || list[0]).name })
-const starting = ref(false)
-async function start() {
-  starting.value = true
-  try {
-    await api.post('train/run', {
-      dataset: name.value, model: run.model, folder: picked.value?.folder, family: familyId.value, name: run.name || name.value, trigger: trigger.value.trim(),
-      steps: run.steps || undefined, rank: run.rank || undefined, learning_rate: run.learning_rate || undefined, batch_size: run.batch_size || undefined,
-    })
-    await loadHome()
-    app.toast('Training queued', 'success', 'You can leave this screen: it keeps going on the instance.')
-  } catch (e) {
-    app.toast('Not started', 'error', e.message)
-  } finally {
-    starting.value = false
+// ---- trainings -----------------------------------------------------------------------------------------------
+const form = ref(null)
+const datasetRuns = computed(() => (home.value?.runs || []).filter((r) => r.dataset === name.value && !r.bundle))
+// "Train again": open the run's dataset and put its settings into the form.
+let pendingSettings = null
+function trainAgain(r) {
+  pendingSettings = r.settings
+  if (name.value === r.dataset) applyPending()
+  else go('train', { d: r.dataset })
+}
+function applyPending() {
+  if (pendingSettings && form.value) {
+    form.value.useSettings(pendingSettings)
+    pendingSettings = null
+    app.toast('Settings of that run are in the form', 'success', 'Change what you want and press Train.')
   }
 }
-async function cancelRun(r) {
-  if (!confirm('Stop this training? What it has learned so far is lost.')) return
-  await api.post(`train/runs/${r.id}/cancel`).catch((e) => app.toast(e.message, 'error'))
-  loadHome()
-}
-async function forget(r) {
-  await api.post(`train/runs/${r.id}/forget`)
-  loadHome()
-}
-const progress = computed(() => {
-  const p = app.comfy?.progress
-  return p?.max ? (100 * p.value) / p.max : 0
-})
-const stepNow = computed(() => app.comfy?.progress?.value || 0)
-const isActive = (r) => app.comfy?.running === r.id || r.state === 'running'
-const tone = (s) => (s === 'done' ? 'ok' : s === 'failed' ? 'danger' : s === 'cancelled' ? 'neutral' : 'primary')
-function useInSerene(r) {
-  try {
-    const key = 'comfortable-serene'
-    const f = JSON.parse(localStorage.getItem(key) || '{}')
-    const loras = (f.loras || []).filter((l) => l.name !== r.lora)
-    loras.push({ name: r.lora, strength: 1, title: r.name })
-    const prompt = r.trigger && !(f.prompt || '').includes(r.trigger) ? `${r.trigger}${f.prompt ? `, ${f.prompt}` : ''}` : f.prompt || ''
-    localStorage.setItem(key, JSON.stringify({ ...f, loras, prompt, model: r.model || f.model, family: '' }))
-  } catch { /* private mode: add it by hand in Serene */ }
-  go('serene')
+watch(form, applyPending)
+async function started() {
+  await loadHome()
 }
 // Last, once everything loadDataset touches exists.
 watch(name, loadDataset, { immediate: true })
@@ -324,6 +359,7 @@ watch(name, loadDataset, { immediate: true })
         <h1 class="truncate text-base font-semibold">{{ name ? name : 'Train a LoRA' }}</h1>
         <p class="text-xs text-fg2">{{ name ? `${data?.items.length ?? '…'} picture(s)` : 'Teach a model a character, an outfit or a style from your own pictures.' }}</p>
       </div>
+      <Btn v-if="name && data?.items.length" size="sm" variant="ghost" title="Pictures and captions as one zip: keep it, or upload it on the next instance" @click="downloadZip"><Download class="size-4" /> Zip</Btn>
       <Btn v-if="name && data" size="sm" variant="ghost" @click="removeDataset"><Trash2 class="size-4" /> Delete</Btn>
     </header>
     <p v-if="error" class="flex items-start gap-2 rounded-lg bg-[color-mix(in_srgb,var(--destructive-hover)_14%,transparent)] px-3 py-2 text-sm text-danger-hover"><CircleAlert class="mt-0.5 size-4 shrink-0" /> {{ error }}</p>
@@ -394,28 +430,7 @@ watch(name, loadDataset, { immediate: true })
         <section v-if="home.runs.length">
           <h2 class="mb-2 text-xs font-medium uppercase tracking-wide text-muted">Trainings</h2>
           <ul class="space-y-2">
-            <li v-for="r in home.runs" :key="r.id" class="rounded-xl border border-subtle bg-panel p-3">
-              <div class="flex flex-wrap items-center gap-2 text-sm">
-                <Tag :tone="tone(r.state)"><LoaderCircle v-if="OPEN.includes(r.state)" class="size-3 animate-spin" /><Check v-else-if="r.state === 'done'" class="size-3" />{{ r.state }}</Tag>
-                <span class="min-w-0 flex-1 truncate font-medium">{{ r.name }}</span>
-                <Btn v-if="OPEN.includes(r.state)" size="sm" variant="ghost" @click="cancelRun(r)"><Square class="size-3.5" /> Stop</Btn>
-                <Btn v-if="r.state === 'done' && r.lora" size="sm" variant="ghost" @click="openCard(r)"><IdCard class="size-3.5" /> Card</Btn>
-                <Btn v-if="r.state === 'done' && r.lora" size="sm" variant="primary" @click="useInSerene(r)"><Feather class="size-3.5" /> Use it</Btn>
-                <Btn v-if="!OPEN.includes(r.state)" size="icon-sm" variant="ghost" aria-label="Remove from this list" @click="forget(r)"><X class="size-4" /></Btn>
-              </div>
-              <p class="mt-1 truncate text-xs text-fg2">{{ r.pictures }} pictures · {{ r.steps }} steps · rank {{ r.rank }} · {{ String(r.model || '').split('/').pop() }}</p>
-              <template v-if="OPEN.includes(r.state) && r.engine === 'kohya'">
-                <Bar :value="r.progress ? (100 * r.progress.value) / r.progress.max : 0" :indeterminate="!r.progress" class="mt-2" label="Training progress" />
-                <p class="mt-1 text-xs text-muted tabular">{{ r.progress ? `step ${r.progress.value} of ${r.progress.max}` : r.note }}<template v-if="r.progress?.loss"> · loss {{ r.progress.loss }}</template></p>
-              </template>
-              <template v-else-if="OPEN.includes(r.state) && isActive(r)">
-                <Bar :value="progress" :indeterminate="!progress" class="mt-2" label="Training progress" />
-                <p v-if="stepNow" class="mt-1 text-xs text-muted tabular">step {{ stepNow }} of {{ app.comfy?.progress?.max }}</p>
-              </template>
-              <p v-if="r.lora" class="mt-1 text-xs text-ok">Saved as loras/{{ r.lora }}<template v-if="r.ema_lora"> and loras/{{ r.ema_lora }}</template><template v-if="r.trigger"> · trigger word: {{ r.trigger }}</template></p>
-              <p v-if="r.error" class="mt-1 break-words text-xs text-danger-hover">{{ r.error }}</p>
-              <img v-if="r.loss_graph" :src="viewUrl(r.loss_graph)" alt="Loss during training" class="mt-2 max-h-48 rounded-lg" />
-            </li>
+            <TrainRun v-for="r in home.runs" :key="r.id" :run="r" @changed="loadHome" @card="openCard" @again="trainAgain" />
           </ul>
         </section>
       </template>
@@ -435,10 +450,11 @@ watch(name, loadDataset, { immediate: true })
           </label>
           <label class="inline-flex h-9 cursor-pointer items-center gap-1.5 rounded-md bg-primary px-3 text-sm font-medium text-white hover:bg-primary-hover">
             <LoaderCircle v-if="uploading" class="size-4 animate-spin" /><ImagePlus v-else class="size-4" /> {{ uploading || 'Add pictures' }}
-            <input type="file" class="sr-only" accept="image/*" multiple :disabled="!!uploading" @change="addPictures($event.target.files); $event.target.value = ''" />
+            <input type="file" class="sr-only" accept="image/*,.zip,.txt,.caption" multiple :disabled="!!uploading" @change="addPictures($event.target.files); $event.target.value = ''" />
           </label>
         </div>
-        <p class="text-xs text-muted">15-40 sharp, varied pictures work well. New pictures start with the trigger word as their caption; a good caption also says what changes from picture to picture (pose, clothes, place).</p>
+        <p class="text-xs text-muted">15-40 sharp, varied pictures work well. New pictures start with the trigger word as their caption; a good caption also says what changes from picture to picture (pose, clothes, place). A folder that already has captions (picture.png + picture.txt) can come as one zip, or pick the pictures and their .txt files together.</p>
+        <p v-if="checks.length" class="flex items-start gap-1.5 text-xs text-warn"><CircleAlert class="mt-0.5 size-3.5 shrink-0" /> {{ checks.join(' · ') }}</p>
         <div v-if="data.items.length" class="flex flex-wrap gap-2 text-xs">
           <Btn size="sm" @click="captionAll('prefix')">Put the trigger word in front of every caption</Btn>
           <Btn size="sm" variant="ghost" @click="captionAll('empty')">Only fill empty captions</Btn>
@@ -468,6 +484,24 @@ watch(name, loadDataset, { immediate: true })
           <p v-else-if="tagJob?.state === 'failed'" class="break-words text-xs text-danger-hover">{{ tagJob.error }}</p>
           <p v-else-if="tagJob?.failed?.length" class="text-xs text-warn">Not tagged: {{ tagJob.failed.map((f) => f.file).join(', ') }}</p>
         </div>
+        <details v-if="data.items.length" class="rounded-xl border border-subtle bg-panel px-3 py-2 text-sm">
+          <summary class="flex cursor-pointer items-center gap-1.5 text-xs font-medium uppercase tracking-wide text-muted"><Replace class="size-3.5" /> Edit every caption</summary>
+          <div class="mt-2 space-y-2">
+            <form class="flex flex-wrap items-center gap-2" @submit.prevent="editCaptions('add')">
+              <input v-model="bulk.add" placeholder="Tags to add, e.g. solo, simple background" class="h-8 min-w-40 flex-1 rounded-md border border-subtle bg-card px-2 text-xs" aria-label="Tags to add" />
+              <select v-model="bulk.where" class="h-8 rounded-md border border-subtle bg-card px-2 text-xs" aria-label="Where">
+                <option value="end">at the end</option><option value="front">after the trigger word</option>
+              </select>
+              <Btn size="sm" type="submit" :disabled="!bulk.add.trim()">Add</Btn>
+            </form>
+            <form class="flex flex-wrap items-center gap-2" @submit.prevent="editCaptions('replace')">
+              <input v-model="bulk.find" placeholder="Tag" class="h-8 min-w-28 flex-1 rounded-md border border-subtle bg-card px-2 text-xs" aria-label="Tag to change" />
+              <span class="text-xs text-muted">becomes</span>
+              <input v-model="bulk.replace" placeholder="another tag (empty: take it out)" class="h-8 min-w-28 flex-1 rounded-md border border-subtle bg-card px-2 text-xs" aria-label="New tag" />
+              <Btn size="sm" type="submit" :disabled="!bulk.find.trim()">Change</Btn>
+            </form>
+          </div>
+        </details>
         <div v-if="commonTags.length" class="space-y-2">
           <h3 class="text-xs font-medium uppercase tracking-wide text-muted">Tags in the captions</h3>
           <p class="text-xs text-muted">How many pictures have each tag. Take out what is always true of the character (hair, eyes, a fixed piece of the outfit) so the trigger word learns it; keep what changes from picture to picture. A tag you take out goes into "Never write these".</p>
@@ -485,41 +519,21 @@ watch(name, loadDataset, { immediate: true })
             <img :src="viewUrl(item.view)" alt="" loading="lazy" class="size-24 shrink-0 rounded-md object-cover" />
             <div class="flex min-w-0 flex-1 flex-col gap-1">
               <textarea v-model="item.caption" rows="3" placeholder="Caption" class="w-full flex-1 rounded-md border border-subtle bg-card px-2 py-1 text-xs outline-none focus:border-primary" :aria-label="`Caption of ${item.file}`" @change="saveCaption(item)" />
-              <button class="self-end text-[11px] text-muted hover:text-danger-hover" @click="removePicture(item)">Remove</button>
+              <div class="flex items-center justify-between gap-2 text-[11px]">
+                <span class="tabular" :class="small(item) ? 'text-warn' : 'text-muted'" :title="small(item) ? 'Small: it will look blurry to the trainer' : ''">{{ item.width ? `${item.width}×${item.height}` : '' }}</span>
+                <button class="text-muted hover:text-danger-hover" @click="removePicture(item)">Remove</button>
+              </div>
             </div>
           </li>
         </ul>
       </section>
 
-      <section class="space-y-2 rounded-xl border border-subtle bg-panel p-3 text-sm">
-        <h2 class="text-xs font-medium uppercase tracking-wide text-muted">2 · Train</h2>
-        <label class="flex items-center justify-between gap-3"><span class="text-fg2">Model to train on</span>
-          <select v-model="run.model" class="h-8 max-w-[65%] rounded-md border border-subtle bg-card px-2 text-xs">
-            <option v-for="m in trainable" :key="m.name" :value="m.name">{{ m.name.split('/').pop() }}</option>
-          </select>
-        </label>
-        <label v-if="picked && !picked.family" class="flex items-center justify-between gap-3"><span class="text-warn">What kind of model is this?</span>
-          <select v-model="run.family" class="h-8 rounded-md border border-subtle bg-card px-2 text-xs">
-            <option value="" disabled>Choose</option>
-            <option v-for="(d, id) in home?.defaults || {}" :key="id" :value="id">{{ d.label }}</option>
-          </select>
-        </label>
-        <p v-if="defaults?.hint" class="text-xs" :class="defaults.engine === 'kohya' ? 'text-muted' : 'text-warn'">{{ defaults.hint }}</p>
-        <label class="flex items-center justify-between gap-3"><span class="text-fg2">Name of the LoRA</span>
-          <input v-model="run.name" class="h-8 w-1/2 rounded-md border border-subtle bg-card px-2 text-sm" /></label>
-        <label class="flex items-center justify-between gap-3"><span class="text-fg2">Steps</span>
-          <input v-model.number="run.steps" type="number" min="1" :placeholder="String(defaults?.steps || 1000)" class="h-8 w-28 rounded-md border border-subtle bg-card px-2 text-right" /></label>
-        <label class="flex items-center justify-between gap-3"><span class="text-fg2">Rank (size of the LoRA)</span>
-          <input v-model.number="run.rank" type="number" min="1" max="128" :placeholder="String(defaults?.rank || 16)" class="h-8 w-28 rounded-md border border-subtle bg-card px-2 text-right" /></label>
-        <label class="flex items-center justify-between gap-3"><span class="text-fg2">Learning rate</span>
-          <input v-model.number="run.learning_rate" type="number" step="0.00001" :placeholder="String(defaults?.learning_rate || 0.0001)" class="h-8 w-28 rounded-md border border-subtle bg-card px-2 text-right" /></label>
-        <label class="flex items-center justify-between gap-3"><span class="text-fg2">Pictures per step</span>
-          <input v-model.number="run.batch_size" type="number" min="1" max="16" :placeholder="String(defaults?.batch_size || 1)" class="h-8 w-28 rounded-md border border-subtle bg-card px-2 text-right" /></label>
-        <p class="text-xs text-muted">Empty means the usual value. Training uses the whole GPU: generating waits in the queue until it is done.</p>
-        <Btn variant="primary" size="lg" class="w-full" :loading="starting" :disabled="data.items.length < 2 || !run.model" @click="start">
-          <Play class="size-4" /> Train on {{ data.items.length }} picture(s)
-        </Btn>
-        <p class="text-center text-xs"><a class="text-primary underline" href="#/train">See trainings and progress</a></p>
+      <TrainForm ref="form" :dataset="data" :trigger="trigger" :home="home" :serene="serene" @started="started" />
+      <section v-if="datasetRuns.length" class="space-y-2">
+        <h2 class="text-xs font-medium uppercase tracking-wide text-muted">Trainings of this dataset</h2>
+        <ul class="space-y-2">
+          <TrainRun v-for="r in datasetRuns" :key="r.id" :run="r" @changed="loadHome" @card="openCard" @again="trainAgain" />
+        </ul>
       </section>
     </div>
     <LoraCardDialog v-model:open="look.open" :lora="look.lora" />

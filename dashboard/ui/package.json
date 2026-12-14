@@ -6,7 +6,8 @@
   "description": "Comfortable dashboard UI. Built into ../web, which the backend serves.",
   "scripts": {
     "dev": "vite",
-    "build": "vite build"
+    "build": "vite build",
+    "test": "node --test \"tests/*.test.js\""
   },
   "dependencies": {
     "@fontsource-variable/inter": "5.3.0",

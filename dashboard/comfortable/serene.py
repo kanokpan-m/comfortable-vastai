@@ -438,7 +438,7 @@ def build(req, have=None):
             model = g.add(f"ipadapter{i}", "IPAdapter", model=model if i > 1 else ["ipadapter", 0], ipadapter=["ipadapter", 1], image=img,
                           weight=_num(req.get("reference_strength"), 0.8, 0.0, 3.0), start_at=0.0, end_at=1.0,
                           weight_type=str(req.get("reference_type") or "standard"))
-    inpaint_patch = mask_out and fam.get("inpaint_patch") and _find(have.get("model_patches", ()), fam["inpaint_patch"])
+    inpaint_patch = mask_out and req.get("inpaint_patch") is not False and fam.get("inpaint_patch") and _find(have.get("model_patches", ()), fam["inpaint_patch"])
     if inpaint_patch:  # Anima redraws a masked area with its own inpainting patch
         g.add("inpaint-patch", "ModelPatchLoader", name=inpaint_patch)
         model = g.add("inpaint-apply", "AnimaLLLiteApply", model=model, model_patch=["inpaint-patch", 0], image=src, mask=mask_out,
@@ -550,7 +550,10 @@ def build(req, have=None):
                         negative=detail_cond[1], bbox_detector=det, seed=seed, steps=d["steps"] or steps, cfg=cfg, sampler_name=sampler,
                         scheduler=scheduler, denoise=d["denoise"], **DETAIL_SETTINGS, **extra)
     if mask_out and src:  # everything outside the mask stays exactly as it was
-        img = g.add("paste", "ImageCompositeMasked", destination=src, source=img, mask=mask_out, x=0, y=0, resize_source=True)
+        onto = src
+        if count > 1:  # the node gives back as many pictures as it is given to paste onto: one for each of the batch
+            onto = g.add("paste-onto", "RepeatImageBatch", image=src, amount=count)
+        img = g.add("paste", "ImageCompositeMasked", destination=onto, source=img, mask=mask_out, x=0, y=0, resize_source=True)
     if draft:
         g.add("save", "PreviewImage", images=img)
     else:

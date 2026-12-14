@@ -4,7 +4,7 @@ import { notify } from '../lib/notify'
 import { hub, detectHub, refreshHub, HUB_VIEWS } from '../lib/hub'
 import { go, route } from '../lib/route'
 
-const ACTIVE = new Set(['queued', 'starting', 'downloading', 'verifying'])
+export const ACTIVE = new Set(['queued', 'starting', 'downloading', 'verifying'])
 let catalogTimer = null
 let events = null // the one EventSource (init can run again, e.g. once the hub connects an instance)
 

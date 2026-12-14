@@ -115,6 +115,21 @@ export function highlight(raw, { off = [], marks = [] } = {}) {
   })
 }
 
+/** The same runs as ranges of the whole text, [{start, end, kind, mark, off}] in order, for painting it
+ *  in one piece (lib/paint.js). A plain tag (no LoRA's, not left out) needs no paint and is not listed. */
+export function paintRanges(raw, opts) {
+  const out = []
+  let at = 0
+  for (const runs of highlight(raw, opts)) {
+    for (const r of runs) {
+      if (r.kind !== 'tag' || r.mark >= 0 || r.off) out.push({ start: at, end: at + r.text.length, kind: r.kind, mark: r.mark, off: r.off })
+      at += r.text.length
+    }
+    at += 1 // the line's "\n"
+  }
+  return out
+}
+
 // ---- the Danbooru tag list ----------------------------------------------------------------------------------
 
 // Danbooru's categories, as the list numbers them.

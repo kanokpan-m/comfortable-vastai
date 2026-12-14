@@ -100,13 +100,21 @@ One sd-scripts run at a time; ComfyUI's models are unloaded first so the GPU is 
 | `rank` | 16 | 16 | Up to 128 for `lora`/`loha`; up to 10000 for `lokr`/`lycoris` (full-matrix LoKr needs 1024-10000; 100000 becomes an infinite alpha in fp16, notes §5) |
 | `alpha` | rank / 2 | rank / 2 | Separate from rank |
 | `network_args` | | | `lora`: `conv_dim`, `conv_alpha`. `lokr`: those plus `factor`, `use_tucker`. `loha`: `conv_dim`, `conv_alpha`, `use_tucker`. `lycoris`: `algo` (`lokr` by default, `locon`, `loha`), `conv_dim`, `conv_alpha`, `factor`, `use_tucker`, `full_matrix`, `decompose_both`. Booleans are passed only when true |
-| `optimizer` | `AdamW` | `AdamW` | or `AdamW8bit` |
-| `lr_scheduler` | `cosine` | `cosine` | or `constant`, `constant_with_warmup`, `linear` |
+| `optimizer` | `AdamW` | `AdamW` | `AdamW8bit`, `Prodigy` (learning rate 1.0, the default for it; below 0.1 is refused; `--optimizer_args decouple=True weight_decay=0.01 use_bias_correction=True safeguard_warmup=True d_coef=1`), `Adafactor` (`scale_parameter=False relative_step=False warmup_init=False`, so our rate and scheduler stay), `Lion` (default rate 3e-5). A rate above 0.01 is refused for all but Prodigy |
+| `lr_scheduler` | `cosine` | `cosine` | or `constant`, `constant_with_warmup`, `linear`, `cosine_with_restarts` (`lr_restarts`, default 3) |
 | `lr_warmup` | min(100, steps / 20) steps | 0.05 | Below 1: a share of the steps |
 | `max_token_length` | 75 | 225 | 75, 150 or 225. At 75 a long caption loses its fixed tail first (notes §2) |
 | `save_every` | 0 (none) | 10% of the steps | Checkpoint interval in steps |
 | `ema` | off | `sigma_rel` 0.2 | `true`, `false` or `{"sigma_rel": 0.1}`. Post-hoc EMA over the run's scheduled checkpoints in step order, after the run finishes; the final file only when no step file already holds the last step. Needs `save_every`. Not after a stop |
-| `loss` | `min_snr` | `min_snr` | `min_snr` (`min_snr_gamma`, default 5) or `debiased`, which leaves min-SNR out: given both, sd-scripts applies both (notes §7) |
+| `loss` | `min_snr` | `min_snr` | `min_snr` (`min_snr_gamma`, default 5), `debiased`, which leaves min-SNR out: given both, sd-scripts applies both (notes §7), or `none` |
+| `noise_offset` | off | off | 0-0.2 |
+| `network_dropout`, `scale_weight_norms` | off | off | `networks.lora` only (0-0.5, 0-10) |
+| `network_weights` | | | Keep training a LoRA from `models/loras` (its network type and rank must match) |
+| `checkpoints` | | | How many step checkpoints, evenly spread: sets `save_every` when that is not given; 0 also turns `ema` off |
+| `sample_first` | off | off | Samples before the first step too (`--sample_at_first`) |
+| `num_repeats`, `shuffle_caption`, `keep_tokens`, `caption_tag_dropout_rate`, `caption_dropout_rate`, `flip_aug` | | | Dataset runs only: the subset's caption options, and mirroring (allowed here, never in a bundle). `views` counts repeats |
+| `sample_prompts` | | | Dataset runs only: one prompt per line; lines without `--w/--h/--s/--l/--d` get the run's size, 28 steps, CFG 6, seed 1234 |
+| `resolution` | 1024 | | Dataset runs: the training size, 512-2048 |
 | `validate_every` | | `save_every` or 200 | Validation loss every N steps, when the bundle has a validation block. sd-scripts also validates at every epoch end |
 | `sample_every` | 0 | 0 | Sample pictures every N steps from the bundle's prompts |
 | `gradient_checkpointing` | true | true | |
@@ -136,6 +144,22 @@ Decided in this order and recorded in the run as `prediction: {type, zsnr, basis
 4. "vpred" in the file name (not the folder), only for runs that did not pin the checkpoint, and only
    after hashing the file shows it is not one of the known ones.
 5. Otherwise epsilon.
+
+## The Train screen
+
+A dataset page offers presets by what the LoRA should learn (`trainer.PRESETS`: character, art style, outfit
+or object, hands-off Prodigy, quick test; community starting points, not measured here) and every option
+above in groups under the model and length. The form is kept per dataset in the browser, and "Train again"
+on a run puts that run's `settings` back into it. Each sd-scripts run opens into its details: Save now,
+Pause/Resume, Stop and keep, Sample now (a prompt or the run's own), the loss curve and the pictures with the
+highest average loss (`kohya.loss_summary`, from `loss.jsonl`), samples by step, and the step checkpoints,
+each of which `POST /api/train/runs/<id>/publish {"file"}` copies into `models/loras` as
+`<name>-step<N>.safetensors`.
+
+Datasets: pictures may come with their `.txt` captions (picked together, or one zip streamed to
+`POST /api/train/datasets/<name>/import`), `GET .../zip` gives pictures and captions back as one zip, and
+`POST .../captions/edit` adds tags to every caption or swaps or removes one tag. Each picture's size is listed,
+and pictures under 512 pixels on a side are flagged.
 
 ## Training bundles
 

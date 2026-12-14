@@ -75,7 +75,16 @@ https://raw.githubusercontent.com/kanokpan-m/comfortable-vastai/refs/heads/main/
   picks anew for every picture. **From a picture** loads the settings a picture was made with: Serene
   stamps every picture with its request (a `serene` text chunk), and ComfyUI, A1111, Forge and Civitai
   pictures are read from their workflow or parameters; the model and LoRAs are matched to this
-  instance's files.
+  instance's files. What isn't here is listed with where it can be downloaded (your library, Suggested, the
+  picture's hash, then a search by name): **Install missing** gets it all, and the settings fill in when it is done.
+- **Retouch (Serene).** Fix or redraw parts of a finished picture, in a browser tab of its own. Paint over the
+  part (brush, lasso, or **Find faces / hands** with the Face & hand detailer kit), say what goes there, pick
+  Detail, Repair or Replace. Each painted spot is cut out with what is around it, redrawn at the model's full
+  size (a small face gets a megapixel to itself) and blended back through a soft edge, so nothing outside the
+  paint changes. Every spot gives a few versions to pick from; a ControlNet can hold the shapes. It starts with
+  the model, LoRAs and prompt the picture was made with. Every step works on a copy and can be gone back to, and
+  **Save a copy** makes a new picture in the gallery: the one you opened is never changed. Open it from a
+  picture's Retouch button in Serene or the Gallery.
 - **LoRA cards (Serene).** Every LoRA can have a thumbnail, a default prompt, a negative and a strength, also
   the ones you trained yourself. Adding the LoRA puts its default prompt in the box at its strength; removing
   it takes that prompt out again. Set one from a picture you like (its menu: "Make this ...'s look"), from the
@@ -227,7 +236,7 @@ the folder to `~/.claude/skills/comfortable/`).
 | `lib/tagger-setup.sh`, `lib/wd_tagger.py` | The Train screen's auto-tagger: its own CPU environment (ONNX Runtime), and the WD tagger run on a dataset's pictures. |
 | `comfyui_ext/` | The ComfyUI extension: proxies `/comfortable/*` to the dashboard and adds the Comfortable tab and workflow-load check; `batch_preview.py` previews every picture of a batch the dashboard queued (one grid, sent to the dashboard only). |
 | `dashboard/server.py` | Dashboard entry point (aiohttp, runs in ComfyUI's venv; binds 127.0.0.1:17890 behind the portal). |
-| `dashboard/comfortable/` | Backend: `store` (SQLite + incremental MongoDB sync, schema v3), `schema` (document shapes), `sources` (Civitai / Hugging Face), `downloads` (aria2 queue with resume + SHA-256 checks), `models`, `workflows`, `fixer` (model and node-pack resolution), `manager` (ComfyUI-Manager, legacy or built-in `/v2` API), `catalog` (suggestions and starter workflows), `create` (the Create screen: starter forms and runs), `serene` (the Serene screen: builds the ComfyUI graph from a form, plans a press's jobs and batch modifiers), `picture_settings` (Serene's Load settings: a picture's Serene stamp, ComfyUI graph or A1111 parameters), `lora_cards` (a LoRA's thumbnail and default prompt), `prompt_tags` (the prompt box's Danbooru tag list, preset tag lists in `tag_presets.json`, and LoRA training tags), `turbo` (Serene's nonstop mode), `trainer` (LoRA training datasets and runs), `autotag` (WD tagger captions for datasets), `kohya` (SDXL LoRA training with sd-scripts: dataset files, commands, run control), `bundles` (training bundles: upload, hashes, checks), `speedup` (instance speed settings), `library`, `health`, `bench`, `autostop`, `backup`, `updater`, `system`, `gallery`, `api` / `api_more` / `api_catalog` / `api_create` / `api_serene` (routes), `events` (SSE). |
+| `dashboard/comfortable/` | Backend: `store` (SQLite + incremental MongoDB sync, schema v3), `schema` (document shapes), `sources` (Civitai / Hugging Face), `downloads` (aria2 queue with resume + SHA-256 checks), `models`, `workflows`, `fixer` (model and node-pack resolution), `manager` (ComfyUI-Manager, legacy or built-in `/v2` API), `catalog` (suggestions and starter workflows), `create` (the Create screen: starter forms and runs), `serene` (the Serene screen: builds the ComfyUI graph from a form, plans a press's jobs and batch modifiers), `picture_settings` (Serene's Load settings: a picture's Serene stamp, ComfyUI graph or A1111 parameters), `picture_models` (its Install missing: finds downloads for what a loaded picture needs and the instance lacks), `retouch` (Serene's Retouch tab: working copies, cut-outs, blending), `lora_cards` (a LoRA's thumbnail and default prompt), `prompt_tags` (the prompt box's Danbooru tag list, preset tag lists in `tag_presets.json`, and LoRA training tags), `turbo` (Serene's nonstop mode), `trainer` (LoRA training datasets and runs), `autotag` (WD tagger captions for datasets), `kohya` (SDXL LoRA training with sd-scripts: dataset files, commands, run control), `bundles` (training bundles: upload, hashes, checks), `speedup` (instance speed settings), `library`, `health`, `bench`, `autostop`, `backup`, `updater`, `system`, `gallery`, `api` / `api_more` / `api_catalog` / `api_create` / `api_serene` (routes), `events` (SSE). |
 | `catalog/` | The "Suggested by AI" catalog (`catalog.json`), starter workflow graphs (`workflows/`) and the recipes that build them from ComfyUI's official templates (`starters.json`). See [catalog/README.md](catalog/README.md). |
 | `docs/database.md` | The MongoDB / SQLite layout and how instances sync. |
 | `docs/training.md` | LoRA training: the sd-scripts install, run options, training bundles, run control and the routes. |
@@ -235,7 +244,7 @@ the folder to `~/.claude/skills/comfortable/`).
 | `dashboard/web/` | Built web UI (committed, so instances need no Node), served at `/`. |
 | `supervisor/` | supervisord program definition and launcher. |
 | `tools/` | `comfortable.py` (rent/manage CLI), `comfortable_mcp.py` (MCP server for AI assistants, [docs/mcp.md](docs/mcp.md)), `catalog.py` (check, verify and publish the catalog to MongoDB), `starters.py` (build starter workflows from official templates), `starter_api.py` (save each starter in the form ComfyUI runs, for the Create screen), `comfortable_hub.py` (the phone hub), `lora_review.py` (LoRA dataset review, served by the hub), `claude-skill/` (the Claude Code skill), `build-sage-wheel.sh` (the SageAttention wheel published as a release). |
-| `tests/` | `api_test.py` (end-to-end API test, run by CI against a local server) and offline unit tests (`test_cli`, `test_fixer`, `test_store`, `test_mcp`, `test_starters`, `test_hub`, `test_create`, `test_serene`, `test_kohya`, `test_autotag`, `test_review`). |
+| `tests/` | `api_test.py` (end-to-end API test, run by CI against a local server) and offline unit tests (`test_cli`, `test_fixer`, `test_store`, `test_mcp`, `test_starters`, `test_hub`, `test_create`, `test_serene`, `test_retouch`, `test_kohya`, `test_autotag`, `test_review`). |
 
 ## Development
 

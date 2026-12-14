@@ -21,9 +21,11 @@ import asyncio
 import io
 import json
 import math
+import os
 import re
 import shutil
 import time
+import zipfile
 from pathlib import Path
 
 from . import bundles, config, create, kohya, serene
@@ -53,6 +55,38 @@ PIPELINE = {"model": "amanatsuIllustrious_v11.safetensors",
             "views": 20, "rank": 32, "alpha": 16, "network_args": {"conv_dim": 16, "conv_alpha": 8}, "learning_rate": 2e-4,
             "batch_size": 4, "optimizer": "AdamW8bit", "lr_scheduler": "cosine", "lr_warmup": 0.05, "max_token_length": 225,
             "save_every": 250, "ema": {"sigma_rel": 0.2}, "loss": "min_snr"}
+# Starting points for an SDXL-family dataset run by what it should learn, shown as choices on the Train screen.
+# Length is in views (how often each picture is seen), so it scales with the dataset. These are the usual
+# community settings, not measured on this project: the one measured set is PIPELINE above (character bundles).
+PRESETS = {
+    "character": {"label": "Character", "hint": "A person or character: face, hair, body, usual outfit. Keeps the trigger word first and shuffles the other tags.",
+                  "settings": {"views": 80, "batch_size": 2, "network": "lora", "rank": 32, "alpha": 16,
+                               "network_args": {"conv_dim": 16, "conv_alpha": 8}, "learning_rate": 1e-4, "optimizer": "AdamW8bit",
+                               "lr_scheduler": "cosine", "shuffle_caption": True, "keep_tokens": 1, "max_token_length": 225,
+                               "checkpoints": 10, "ema": True}},
+    "style": {"label": "Art style", "hint": "A look across many subjects (50+ varied pictures). Mirrors the pictures and drops a few captions so the style shows without the trigger too.",
+              "settings": {"views": 30, "batch_size": 4, "network": "lora", "rank": 32, "alpha": 16,
+                           "network_args": {"conv_dim": 16, "conv_alpha": 8}, "learning_rate": 1e-4, "optimizer": "AdamW8bit",
+                           "lr_scheduler": "cosine", "shuffle_caption": True, "keep_tokens": 1, "caption_dropout_rate": 0.05,
+                           "flip_aug": True, "max_token_length": 225, "checkpoints": 10, "ema": True}},
+    "concept": {"label": "Outfit or object", "hint": "One thing that appears on different people or in different places: clothes, a prop, a pose.",
+                "settings": {"views": 60, "batch_size": 2, "network": "lora", "rank": 16, "alpha": 8, "learning_rate": 1e-4,
+                             "optimizer": "AdamW8bit", "lr_scheduler": "cosine", "shuffle_caption": True, "keep_tokens": 1,
+                             "max_token_length": 225, "checkpoints": 10}},
+    "prodigy": {"label": "Hands-off (Prodigy)", "hint": "Prodigy finds the learning rate by itself: a good choice when you don't want to tune it.",
+                "settings": {"views": 80, "batch_size": 2, "network": "lora", "rank": 32, "alpha": 16, "learning_rate": 1.0,
+                             "optimizer": "Prodigy", "lr_scheduler": "cosine", "shuffle_caption": True, "keep_tokens": 1,
+                             "max_token_length": 225, "checkpoints": 10}},
+    "quick": {"label": "Quick test", "hint": "A short run to see whether the pictures and captions work before a long one.",
+              "settings": {"views": 25, "batch_size": 2, "network": "lora", "rank": 16, "alpha": 8, "learning_rate": 2e-4,
+                           "optimizer": "AdamW8bit", "lr_scheduler": "cosine", "checkpoints": 0}},
+}
+# The request keys a run remembers, so "Train again" can bring its settings back.
+SETTING_KEYS = ("model", "family", "folder", "name", "trigger", "views", "steps", "batch_size", "network", "rank", "alpha", "network_args",
+                "learning_rate", "optimizer", "lr_scheduler", "lr_warmup", "lr_restarts", "max_token_length", "save_every", "checkpoints",
+                "ema", "loss", "min_snr_gamma", "sample_every", "sample_prompts", "sample_first", "text_encoder", "text_encoder_lr",
+                "noise_offset", "network_dropout", "scale_weight_norms", "network_weights", "resolution", "seed", "prediction",
+                "gradient_checkpointing", *kohya.DATASET_OPTIONS)
 # What a run may set on the Train LoRA node; everything else keeps the node's own default.
 TRAIN_KEYS = ("batch_size", "grad_accumulation_steps", "steps", "learning_rate", "rank", "optimizer", "loss_function", "seed",
               "training_dtype", "lora_dtype", "quantized_backward", "algorithm", "gradient_checkpointing", "checkpoint_depth",
@@ -71,13 +105,23 @@ def _folder(name):
 
 
 # ---- datasets ------------------------------------------------------------------------------------------
+def _size(p):
+    try:
+        from PIL import Image
+        with Image.open(p) as im:  # reads the header only
+            return im.size
+    except Exception:
+        return (0, 0)
+
+
 def _items(folder):
     out = []
     for p in sorted(folder.iterdir(), key=lambda x: x.name.lower()):
         if p.suffix.lower() in IMAGE_EXTS and p.is_file():
             cap = p.with_suffix(".txt")
+            w, h = _size(p)
             out.append({"file": p.name, "caption": cap.read_text(encoding="utf-8").strip() if cap.is_file() else "",
-                        "view": {"filename": p.name, "subfolder": folder.name, "type": "input"}})
+                        "width": w, "height": h, "view": {"filename": p.name, "subfolder": folder.name, "type": "input"}})
     return out
 
 
@@ -143,18 +187,85 @@ def _store_picture(folder, filename, data, resolution, caption):
     return target.name
 
 
-async def add_pictures(name, files, resolution=1024, caption=""):
-    """files: [(filename, bytes)]. Returns the dataset; pictures Pillow can't read are reported, not fatal."""
+CAPTION_EXTS = (".txt", ".caption")
+MAX_ZIP_FILES = 5000
+
+
+def _unpack(files, zip_paths=()):
+    """Uploaded files with any .zip opened up (sent in the request, or streamed to disk first: `zip_paths`):
+    [(filename, bytes)] of pictures, and {picture stem: caption} from the .txt / .caption files next to them (a
+    kohya-style dataset folder, zipped or picked as loose files)."""
+    pictures, captions = [], {}
+
+    def take(filename, data):
+        base = filename.replace("\\", "/").rsplit("/", 1)[-1]
+        stem, ext = (base.rsplit(".", 1) + [""])[:2]
+        ext = f".{ext.lower()}"
+        if base.startswith(".") or "__MACOSX" in filename:
+            return
+        if ext in CAPTION_EXTS:
+            captions[stem] = data.decode("utf-8", "replace").strip().splitlines()[0].strip() if data.strip() else ""
+        elif ext in IMAGE_EXTS + (".bmp", ".gif", ".avif"):
+            pictures.append((base, data))
+
+    def unzip(source):
+        try:
+            with zipfile.ZipFile(source) as z:
+                members = [m for m in z.infolist() if not m.is_dir()]
+                if len(members) > MAX_ZIP_FILES:
+                    raise ValueError(f"The zip has more than {MAX_ZIP_FILES} files")
+                for m in members:
+                    take(m.filename, z.read(m))
+        except zipfile.BadZipFile:
+            raise ValueError("That is not a zip file (or it is damaged)")
+
+    for filename, data in files:
+        if str(filename).lower().endswith(".zip"):
+            unzip(io.BytesIO(data))
+        else:
+            take(str(filename or "picture"), data)
+    for path in zip_paths:
+        unzip(path)
+    return pictures, captions
+
+
+async def add_pictures(name, files, resolution=1024, caption="", zip_paths=()):
+    """files: [(filename, bytes)]: pictures, their caption files, or zips of both. A picture with a caption file of
+    the same name gets that caption; the others get `caption` (the trigger word). Returns the dataset; pictures
+    Pillow can't read are reported, not fatal."""
     d = _folder(name)
     d.mkdir(parents=True, exist_ok=True)
     resolution = max(256, min(2048, int(resolution or 1024)))
+    pictures, captions = await asyncio.to_thread(_unpack, files, zip_paths)
     added, failed = [], []
-    for filename, data in files:
+    for filename, data in pictures:
+        own = captions.get(filename.rsplit(".", 1)[0])
         try:
-            added.append(await asyncio.to_thread(_store_picture, d, filename or "picture", data, resolution, caption.strip()))
+            added.append(await asyncio.to_thread(_store_picture, d, filename or "picture", data, resolution,
+                                                 (own if own is not None else caption).strip()))
         except Exception as exc:
             failed.append({"file": filename, "error": str(exc)[:120]})
+    if not pictures and captions:
+        failed.append({"file": "captions", "error": "Caption files came without their pictures: send both together (or in one zip)"})
     return {**dataset(name), "added": added, "failed": failed}
+
+
+def zip_dataset(name):
+    """The dataset as a zip (pictures and .txt captions, as sd-scripts and other trainers read them): a copy to keep
+    before the instance goes, or to upload on the next one. Written to <data>/exports/<name>.zip, replacing the
+    last export of the same dataset. Returns its path."""
+    d = _folder(name)
+    if not d.is_dir():
+        raise KeyError(f"No dataset called {name}")
+    out = config.DATA_DIR / "exports" / f"{slug(name)}.zip"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    tmp = out.with_suffix(".part")
+    with zipfile.ZipFile(tmp, "w", zipfile.ZIP_STORED) as z:  # PNGs don't shrink: storing is as small and much faster
+        for p in sorted(d.iterdir()):
+            if p.is_file() and p.suffix.lower() in IMAGE_EXTS + (".txt",):
+                z.write(p, f"{slug(name)}/{p.name}")
+    os.replace(tmp, out)
+    return out
 
 
 def _picture(name, file):
@@ -177,6 +288,32 @@ def caption_all(name, text, mode="prefix"):
         new = text if mode == "replace" else (cur or text) if mode == "empty" else (cur if cur.startswith(text) else f"{text}, {cur}".rstrip(", "))
         if new != cur:
             (_folder(name) / i["file"]).with_suffix(".txt").write_text(new, encoding="utf-8")
+            n += 1
+    return {"changed": n}
+
+
+def edit_captions(name, find="", replace="", add="", where="end"):
+    """Bulk caption edits: put the tags in `add` into every caption that lacks them (at the end, or after the first
+    tag, the trigger word), and/or swap the tag `find` for `replace` (empty: take it out). Tags are compared as the
+    tagger writes them (underscores = spaces, any case). Returns how many captions changed."""
+    from . import autotag
+    adds = autotag.split(add)
+    old, new = autotag.key(find), str(replace or "").strip()
+    if not adds and not old:
+        raise ValueError("Say which tag to add or to change")
+    n = 0
+    for i in _items(_folder(name)):
+        tags = autotag.split(i["caption"])
+        if old:
+            tags = [new if autotag.key(t) == old else t for t in tags]
+            tags = [t for t in dict.fromkeys(tags) if t]
+        have = {autotag.key(t) for t in tags}
+        extra = [t for t in adds if autotag.key(t) not in have]
+        if extra:
+            tags = (tags[:1] + extra + tags[1:]) if where == "front" else tags + extra
+        text = ", ".join(tags)
+        if text != i["caption"]:
+            (_folder(name) / i["file"]).with_suffix(".txt").write_text(text, encoding="utf-8")
             n += 1
     return {"changed": n}
 
@@ -265,18 +402,28 @@ def kohya_run(req, ds, fid, taken=(), opts=None):
     return {"id": f"kohya-{int(time.time())}-{out}", "engine": "kohya", "state": "running", "at": int(time.time()), "dataset": ds["name"],
             "pictures": ds.get("pictures", len(ds.get("items") or [])), "model": str(req.get("model") or "").strip(),
             "trigger": str(req.get("trigger") or ds.get("trigger") or "").strip(), "name": out, "output": out, "family": fid,
-            **{k: o[k] for k in ("steps", "rank", "alpha", "learning_rate", "batch_size", "network", "network_args", "optimizer",
-                                 "lr_scheduler", "lr_warmup", "max_token_length", "save_every", "sample_every", "ema", "loss", "seed", "text_encoder_lr")}}
+            **{k: o.get(k) for k in ("steps", "rank", "alpha", "learning_rate", "batch_size", "network", "network_args", "optimizer",
+                                     "lr_scheduler", "lr_warmup", "lr_restarts", "max_token_length", "save_every", "sample_every", "ema",
+                                     "loss", "seed", "text_encoder_lr", "noise_offset", "network_dropout", "scale_weight_norms")},
+            "settings": {k: req[k] for k in SETTING_KEYS if req.get(k) not in (None, "")}}
 
 
 def _views_to_steps(req, samples, batch_size):
     """Length given as views per picture (a picture with num_repeats 1 is seen that often), as the pipeline states
-    it, turned into steps: views x samples per epoch / batch size."""
+    it, turned into steps: views x samples per epoch / batch size. `checkpoints` (how many step files, evenly
+    spread) becomes save_every once the steps are known."""
     views = req.get("views")
-    if views in (None, ""):
-        return req
-    views = max(0.1, min(10000.0, float(views)))
-    return {**req, "views": views, "steps": max(1, math.ceil(views * samples / max(1, batch_size)))}
+    if views not in (None, ""):
+        views = max(0.1, min(10000.0, float(views)))
+        req = {**req, "views": views, "steps": max(1, math.ceil(views * samples / max(1, batch_size)))}
+    n = req.get("checkpoints")
+    if n not in (None, "") and req.get("save_every") in (None, ""):
+        n = max(0, min(100, int(n)))
+        steps = int(req.get("steps") or kohya.DEFAULTS["steps"])
+        req = {**req, "save_every": max(1, math.ceil(steps / n)) if n else 0}
+        if not n:
+            req["ema"] = False
+    return req
 
 
 async def _bundle_source(req):
@@ -328,10 +475,14 @@ async def _launch_kohya(req, fid, source, path):
     if bundle:
         source["plan"] = kohya.plan(source["spec"], source["counts"], batch)
         source["pictures"] = source["plan"]["pictures"]
-    req = _views_to_steps(req, source["plan"]["samples_per_epoch"] if bundle else source["pictures"], batch)
+    req = _views_to_steps(req, source["plan"]["samples_per_epoch"] if bundle else source["pictures"] * source["options"]["num_repeats"], batch)
     opts = kohya.train_options(req, bundle)
     run = kohya_run(req, source, fid, opts=opts)
     run.update(model_sha256=pin, prediction=pred, views=req.get("views"))
+    if not bundle:
+        run.update(dataset_options=source["options"], resolution=source.get("resolution") or kohya.DEFAULTS["resolution"],
+                   network_weights=Path(source["network_weights"]).name if source.get("network_weights") else None,
+                   sample_prompts=bool(kohya.sample_prompt_file(source.get("sample_prompts") or "")))
     if bundle:
         run.update(bundle=source["name"], bundle_sha256=source["bundle_sha256"], manifest_sha256=source["manifest_sha256"],
                    plan=source["plan"], validation=bool(source["spec"].get("validation")))
@@ -356,8 +507,17 @@ async def start(req):
     if len(ds["items"]) < 2:
         raise ValueError("Add at least a few pictures first (10-30 is a good start)")
     if DEFAULTS.get(fid, {}).get("engine") == "kohya":
+        weights = None
+        if req.get("network_weights"):
+            weights = model_path("loras", str(req["network_weights"]), subdirs=True)
+            if not weights.is_file():
+                raise ValueError(f"loras/{req['network_weights']} isn't installed")
+        res = req.get("resolution")
+        res = max(512, min(2048, int(res))) if res not in (None, "") else None
+        kohya.sample_prompt_file(req.get("sample_prompts") or "")  # a bad prompt list is reported now
         return await _start_kohya(req, fid, {"kind": "dataset", "name": ds["name"], "folder": _folder(ds["name"]),
-                                             "pictures": len(ds["items"]), "resolution": req.get("resolution")})
+                                             "pictures": len(ds["items"]), "resolution": res, "options": kohya.dataset_options(req),
+                                             "sample_prompts": req.get("sample_prompts"), "network_weights": weights})
     info = await create.object_info()
     graph, used = build(req, info)
     missing = serene.check_nodes(graph, info)
@@ -460,6 +620,12 @@ def defaults():
     return out
 
 
+def options():
+    """What the Train screen offers for sd-scripts runs: the presets and the allowed values."""
+    return {"presets": PRESETS, "optimizers": list(kohya.OPTIMIZERS), "optimizer_lr": kohya.OPTIMIZER_LR,
+            "schedulers": list(kohya.SCHEDULERS), "networks": {k: {"max_rank": v[2], "args": list(v[1])} for k, v in kohya.NETWORKS.items()}}
+
+
 async def cancel(run_id):
     """Stop a run now. An sd-scripts run is killed without saving; POST .../command {"command": "stop"} saves the
     current weights first."""
@@ -504,6 +670,16 @@ def run_command(run_id, body):
     if run["state"] not in ("queued", "running"):
         raise ValueError(f"The run is {run['state']}")
     return kohya.send(run, str(body.get("command") or ""), body)
+
+
+def publish_checkpoint(run_id, file):
+    """A step checkpoint of an sd-scripts run, copied into models/loras to try it."""
+    run = _run(run_id)
+    if run.get("engine") != "kohya" or not run.get("run_dir"):
+        raise ValueError("Only sd-scripts runs keep step checkpoints")
+    name = kohya.publish_checkpoint(run, str(file or ""))
+    bus.publish("models", {})
+    return {"lora": name}
 
 
 def run_file(run_id, rel):

@@ -7,6 +7,7 @@ import {
 } from '@lucide/vue'
 import { api } from '../lib/api'
 import { go } from '../lib/route'
+import { openRetouch } from '../lib/retouch'
 import { useApp } from '../stores/app'
 
 // Ctrl/Cmd+K: jump to any screen, model or bundle, or run an action, from the keyboard.
@@ -20,6 +21,7 @@ const run = (fn) => async () => { app.paletteOpen = false; try { await fn() } ca
 const items = computed(() => {
   const base = [
     { group: 'Go to', label: 'Serene', hint: 'easy generation with any model', icon: Feather, run: run(() => go('serene')) },
+    { group: 'Go to', label: 'Retouch', hint: 'redraw parts of a picture, in a new tab', icon: Wand2, run: run(() => openRetouch()) },
     { group: 'Go to', label: 'Train a LoRA', hint: 'from your pictures', icon: GraduationCap, run: run(() => go('train')) },
     { group: 'Go to', label: 'Library', icon: BookMarked, run: run(() => go('library')) },
     { group: 'Go to', label: 'Suggested by AI', hint: 'curated packs', icon: Sparkles, run: run(() => go('suggested')) },
