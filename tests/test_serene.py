@@ -112,6 +112,11 @@ class BuildTests(unittest.TestCase):
         self.assertEqual(g["save"]["inputs"]["images"], ["paste", 0])
         self.assertEqual(used["denoise"], 0.85)
         self.assertEqual(g["sample"]["inputs"]["model"], ["soft-mask", 0])
+        # several at once: pasted onto as many copies of the picture, or only the first would come back
+        many, _ = serene.build({**SDXL, "image": "in.png", "mask": "m.png", "count": 3}, HAVE)
+        self.assertEqual(many["paste-onto"]["inputs"], {"image": ["image", 0], "amount": 3})
+        self.assertEqual(many["paste"]["inputs"]["destination"], ["paste-onto", 0])
+        reachable(many)
         reachable(g)
         with self.assertRaises(ValueError):
             serene.build({**SDXL, "mask": "m.png"}, HAVE)
@@ -404,6 +409,65 @@ class PromptTagTests(unittest.TestCase):
             self.pt.lora_tags("sub/veera.ckpt")
         with self.assertRaises(FileNotFoundError):
             self.pt.lora_tags("nope.safetensors")
+
+
+class LoraCardTests(unittest.TestCase):
+    """A LoRA's thumbnail and default prompt (lora_cards.py)."""
+
+    def setUp(self):
+        from comfortable import lora_cards, store
+        self.lc = lora_cards
+        self.store = store.Store(os.path.join(tempfile.mkdtemp(), "cards.db"))
+
+    def png(self, size=(832, 1216), color=(200, 30, 30)):
+        from PIL import Image
+        buf = io.BytesIO()
+        Image.new("RGB", size, color).save(buf, "PNG")
+        return buf.getvalue()
+
+    def test_a_card_is_found_by_file_name_in_any_folder_and_by_its_ema(self):
+        self.lc.save(self.store, "aov/Aoi-aov-v1.safetensors", {"prompt": " 1girl, aoi ", "strength": "0.65"})
+        for name in ("aoi-aov-v1.safetensors", "other/AOI-aov-v1.safetensors", "aoi-aov-v1-ema.safetensors"):
+            self.assertEqual(self.lc.find(self.store, name)["prompt"], "1girl, aoi")
+        self.assertIsNone(self.lc.find(self.store, "aoi-aov-v2.safetensors"))
+        self.assertEqual(self.lc.listing(self.store)["aoi-aov-v1"]["strength"], 0.65)
+
+    def test_saving_one_field_keeps_the_rest_and_an_ema_card_starts_as_a_copy(self):
+        self.lc.save(self.store, "a.safetensors", {"prompt": "p", "negative": "n", "strength": 0.7}, self.png())
+        self.lc.save(self.store, "a.safetensors", {"strength": 0.9})
+        card = self.lc.find(self.store, "a.safetensors")
+        self.assertEqual((card["prompt"], card["negative"], card["strength"]), ("p", "n", 0.9))
+        self.assertTrue(card["picture"])
+        self.lc.save(self.store, "a-ema.safetensors", {"strength": 1})
+        self.assertEqual(self.lc.find(self.store, "a-ema.safetensors")["prompt"], "p")
+        self.assertEqual(self.lc.find(self.store, "a.safetensors")["strength"], 0.9)
+
+    def test_the_picture_is_a_small_webp_kept_out_of_the_list_and_can_be_taken_off(self):
+        from PIL import Image
+        self.lc.save(self.store, "a.safetensors", {}, self.png())
+        with Image.open(io.BytesIO(self.lc.picture(self.store, "a-ema.safetensors"))) as im:
+            self.assertEqual((im.format, im.size), ("WEBP", self.lc.PICTURE_SIZE))
+        listed = self.lc.listing(self.store)["a"]["picture"]
+        self.assertTrue(listed and isinstance(listed, int))
+        self.lc.save(self.store, "a.safetensors", {}, b"")
+        self.assertEqual(self.lc.listing(self.store)["a"]["picture"], 0)
+        with self.assertRaises(FileNotFoundError):
+            self.lc.picture(self.store, "a.safetensors")
+
+    def test_bad_values_are_refused_and_change_nothing(self):
+        self.lc.save(self.store, "a.safetensors", {"prompt": "p"})
+        for changes, pic in (({"strength": 9}, None), ({"strength": "nan"}, None), ({"prompt": "x" * 5000}, None), ({}, b"not a picture")):
+            with self.assertRaises(ValueError):
+                self.lc.save(self.store, "a.safetensors", changes, pic)
+        with self.assertRaises(ValueError):
+            self.lc.save(self.store, "", {"prompt": "p"})
+        self.assertEqual(self.lc.find(self.store, "a.safetensors")["prompt"], "p")
+
+    def test_starter_prompt_leaves_out_what_only_describes_the_dataset(self):
+        out = self.lc.starter([["3d", 203], ["simple background", 203], ["1girl", 201], ["solo", 201], ["aoi_hair", 163],
+                               ["blonde hair", 163], ["grey background", 107], ["full body", 90], ["from behind", 36]])
+        self.assertEqual(out, "1girl, solo, aoi_hair, blonde hair, cowboy shot, looking at viewer")
+        self.assertEqual(self.lc.starter([]), "")
 
 
 class TurboTests(unittest.TestCase):
@@ -884,6 +948,119 @@ class PictureSettingsTests(unittest.TestCase):
             self.read(self.png())
         with self.assertRaises(ValueError):
             self.read(b"not a picture")
+
+
+class MissingModelTests(unittest.TestCase):
+    """Install missing: what a loaded picture needs and isn't here, and where each file can be downloaded."""
+
+    CATALOG = {"packs": [
+        {"id": "anima-core", "title": "Anima core", "base_model": "Anima", "files": [
+            {"filename": "qwen_3_06b_base.safetensors", "category": "text_encoders", "url": "https://huggingface.co/a/b/resolve/main/te.safetensors", "size": 10},
+            {"filename": "qwen_image_vae.safetensors", "category": "vae", "url": "https://huggingface.co/a/b/resolve/main/vae.safetensors", "size": 20}]},
+        {"id": "dmd2", "title": "DMD2", "files": [
+            {"filename": "dmd2_sdxl_4step_lora.safetensors", "category": "loras", "url": "https://huggingface.co/a/b/resolve/main/dmd2.safetensors", "size": 5}]}]}
+    LIBRARY = [{"id": "w1", "name": "WAI Illustrious v17", "filename": "WAI-Nsfw-Illustrious-17.safetensors", "category": "checkpoints",
+                "url": "https://civitai.com/api/download/models/1", "size": 100, "sha256": "abcdef0123456789", "base_model": "Illustrious"},
+               {"id": "own", "name": "my lora", "filename": "my_lora.safetensors", "category": "loras", "url": "", "size": 1}]
+    NONE = {"checkpoints": set(), "loras": set(), "vae": set(), "text_encoders": set()}
+
+    def setUp(self):
+        from comfortable import fixer, picture_models, sources
+        self.pm, self.fixer, self.sources = picture_models, fixer, sources
+        self.saved = (fixer.find_model, sources.civitai_by_hash)
+        self.searched = []
+        fixer.find_model = lambda name, category, *a, **k: self.searched.append((name, category)) or None
+
+        def by_hash(h, *a, **k):
+            raise LookupError("404")
+        sources.civitai_by_hash = by_hash
+
+    def tearDown(self):
+        self.fixer.find_model, self.sources.civitai_by_hash = self.saved
+
+    def missing(self, have=None, library=(), **chunks):
+        from comfortable import picture_settings
+        return picture_settings.read(PictureSettingsTests.png(**chunks), "x.png", have or self.NONE, library)
+
+    def find(self, entries, have=None, **k):
+        return self.pm.find(entries, self.LIBRARY, self.CATALOG, {}, have or self.NONE, **k)["files"]
+
+    def stamp(self, **k):
+        import json
+        return json.dumps({"prompt": "a knight", "seed": 1, "v": 1, **k})
+
+    def test_a_new_instance_lists_every_file_the_picture_needs(self):
+        r = self.missing(serene=self.stamp(model="sub/animaYume_v1.safetensors", folder="diffusion_models", family="anima",
+                                           loras=[{"name": "pixel/knight.safetensors", "strength": 0.8}]))
+        self.assertEqual([(m["kind"], m["name"], m["category"]) for m in r["missing"]], [
+            ("model", "sub/animaYume_v1.safetensors", "diffusion_models"), ("lora", "pixel/knight.safetensors", "loras"),
+            ("text_encoder", "qwen_3_06b_base.safetensors", "text_encoders"), ("vae", "qwen_image_vae.safetensors", "vae")])
+        self.assertEqual([m["note"] for m in r["missing"] if m["note"]], r["notes"])  # the screen shows the list instead of these
+        self.assertNotIn("model", r["settings"])
+
+    def test_nothing_is_missing_when_it_is_all_here(self):
+        have = {**self.NONE, "checkpoints": {"WAI-Nsfw-Illustrious-17.safetensors"}}
+        self.assertEqual(self.missing(have, serene=self.stamp(model="WAI-Nsfw-Illustrious-17.safetensors", folder="checkpoints"))["missing"], [])
+
+    def test_the_speed_lora_is_asked_for_only_when_fast_was_on(self):
+        have = {**self.NONE, "checkpoints": {"WAI-Nsfw-Illustrious-17.safetensors"}}
+        for fast in (True, False):
+            r = self.missing(have, serene=self.stamp(model="WAI-Nsfw-Illustrious-17.safetensors", folder="checkpoints", family="sdxl", fast=fast))
+            self.assertEqual([m["name"] for m in r["missing"]], ["dmd2_sdxl_4step_lora.safetensors"] if fast else [])
+
+    def test_library_first_then_the_catalog_and_the_pictures_own_path_is_kept(self):
+        files = self.find([self.pm.entry("model", "Illustrious/WAI-Nsfw-Illustrious-17.safetensors", "checkpoints", family="sdxl"),
+                           self.pm.entry("lora", "speed/dmd2_sdxl_4step_lora.safetensors", "loras")])
+        self.assertEqual([(x["status"], x["origin"], x["size"]) for x in files], [("found", "library", 100), ("found", "catalog", 5)])
+        self.assertEqual(files[0]["fix"]["candidate"]["filename"], "Illustrious/WAI-Nsfw-Illustrious-17.safetensors")
+        self.assertEqual(files[0]["fix"]["candidate"]["library_id"], "w1")
+        self.assertEqual(files[1]["fix"]["candidate"]["filename"], "speed/dmd2_sdxl_4step_lora.safetensors")
+        self.assertEqual(self.searched, [])  # nothing was looked for online
+
+    def test_a_lora_without_an_address_is_not_found(self):
+        x, = self.find([self.pm.entry("lora", "my_lora.safetensors", "loras")])
+        self.assertEqual((x["status"], "fix" in x), ("unknown", False))
+        self.assertEqual(self.searched, [("my_lora.safetensors", "loras")])
+
+    def test_an_a1111_picture_is_found_by_its_hash_and_read_again_once_installed(self):
+        text = "1girl <lora:knight_v2:0.7>\nSteps: 20, Sampler: Euler, CFG scale: 7, Model hash: 11aa22bb33, Model: yume_v1"
+        entries = self.missing(parameters=text)["missing"]
+        self.assertEqual([(e["kind"], e["name"], e.get("hash")) for e in entries], [("model", "yume_v1", "11aa22bb33"), ("lora", "knight_v2", None)])
+        self.sources.civitai_by_hash = lambda h, *a, **k: {"name": "Anima Yume", "filename": "somethingElse.safetensors", "category": "checkpoints",
+                                                           "url": "https://civitai.com/api/download/models/9", "size": 7, "base_model": "Anima"}
+        files = self.find(entries)
+        self.assertEqual(files[0]["fix"]["candidate"]["filename"], "yume_v1.safetensors")
+        self.assertEqual(files[0]["family"], "anima")
+        # Anima by what was found: its text encoder and VAE come along
+        self.assertEqual([x["name"] for x in files[2:]], ["qwen_3_06b_base.safetensors", "qwen_image_vae.safetensors"])
+        have = {**self.NONE, "checkpoints": {"yume_v1.safetensors"}, "loras": {"knight_v2.safetensors"}}
+        again = self.missing(have, parameters=text)
+        self.assertEqual(again["settings"]["model"], "yume_v1.safetensors")
+        self.assertEqual(again["settings"]["loras"], [{"name": "knight_v2.safetensors", "strength": 0.7}])
+        self.assertNotIn("model", [m["kind"] for m in again["missing"]])
+
+    def test_a_library_model_named_by_hash_keeps_its_own_file_name(self):
+        x = self.find([self.pm.entry("model", "renamed model", "", hash="abcdef0123")])[0]
+        self.assertEqual((x["origin"], x["fix"]["candidate"]["filename"], x["category"]), ("library", "WAI-Nsfw-Illustrious-17.safetensors", "checkpoints"))
+        have = {**self.NONE, "checkpoints": {"WAI-Nsfw-Illustrious-17.safetensors"}}
+        text = "1girl\nSteps: 20, Sampler: Euler, CFG scale: 7, Model hash: abcdef0123, Model: renamed model"
+        self.assertEqual(self.missing(have, self.LIBRARY, parameters=text)["missing"], [])
+
+    def test_lookalikes_and_licensed_files_wait_for_a_yes(self):
+        cand = {"name": "Knight", "filename": "knight_v3.safetensors", "url": "https://civitai.com/api/download/models/3", "size": 3, "category": "loras"}
+        for confidence, extra, status in (("likely", {}, "check"), ("exact", {"gated": True}, "check"), ("exact", {}, "found")):
+            self.fixer.find_model = lambda *a, **k: {"origin": "civitai", "confidence": confidence, "candidate": {**cand, **extra}}  # noqa: B023
+            x, = self.find([self.pm.entry("lora", "knight_v2.safetensors", "loras")])
+            self.assertEqual((x["status"], x["title"]), (status, "Knight"))
+
+    def test_junk_is_ignored_and_a_failed_search_is_not_the_end(self):
+        def boom(*a, **k):
+            raise OSError("offline")
+        self.fixer.find_model = boom
+        files = self.find([{"kind": "virus", "name": "x"}, {"kind": "lora"}, "y", self.pm.entry("lora", "a.safetensors", "loras")])
+        self.assertEqual([(x["name"], x["status"]) for x in files], [("a.safetensors", "unknown")])
+        self.assertTrue(files[0]["search_note"])
+        self.assertEqual(self.find([]), [])
 
 
 class PresetTests(unittest.TestCase):

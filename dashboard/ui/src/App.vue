@@ -26,6 +26,7 @@ const lazy = (loader) => defineAsyncComponent({ loader, loadingComponent: ViewSt
 const views = {
   start: lazy(() => import('./views/StartView.vue')),
   serene: lazy(() => import('./views/SereneView.vue')),
+  retouch: lazy(() => import('./views/RetouchView.vue')),
   train: lazy(() => import('./views/TrainView.vue')),
   create: lazy(() => import('./views/CreateView.vue')),
   saved: lazy(() => import('./views/SavedView.vue')),
@@ -63,8 +64,8 @@ const nav = computed(() => {
   return app.hubOnly ? [start, saved, review] : [start, ...pages.value.slice(0, 2), saved, review, ...pages.value.slice(2)]
 })
 const current = computed(() => (app.hubOnly && !HUB_VIEWS.includes(route.value.view) ? 'start' : route.value.view))
-// The trainer is part of Serene: its tab stays lit there.
-const shown = computed(() => (current.value === 'train' ? 'serene' : current.value))
+// The trainer and Retouch are part of Serene: its tab stays lit there.
+const shown = computed(() => (['train', 'retouch'].includes(current.value) ? 'serene' : current.value))
 const stopsIn = computed(() => Math.max(1, Math.round((app.autostop?.stops_in || 0) / 60)))
 const snooze = () => api.post('autostop/snooze').then((s) => (app.autostop = s)).catch((e) => app.toast(e.message, 'error'))
 </script>

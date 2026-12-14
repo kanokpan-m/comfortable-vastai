@@ -4,11 +4,12 @@ import { onKeyStroke } from '@vueuse/core'
 import {
   Feather, ImagePlus, X, Plus, ChevronDown, LoaderCircle, Square, Download, Layers, SlidersHorizontal, CircleAlert, Shuffle,
   Brush, Spline, Images, PencilLine, GraduationCap, Gauge, Trash2, Eye, Sparkles, Maximize2, Check, LayoutGrid, ChevronRight, Zap,
-  ScanFace, ImageUp, Tags, Dices, Undo2, Copy,
+  ScanFace, ImageUp, Tags, Dices, Undo2, Copy, Wand2,
 } from '@lucide/vue'
 import { api } from '../lib/api'
 import { go, route } from '../lib/route'
-import { useApp } from '../stores/app'
+import { ACTIVE, useApp } from '../stores/app'
+import { bytes } from '../lib/format'
 import { OPEN, useJobs, uploadPicture, viewUrl, inputUrl } from '../lib/jobs'
 import TagPresets from '../components/TagPresets.vue'
 import SereneVariety from '../components/SereneVariety.vue'
@@ -22,7 +23,11 @@ import ModelThumb from '../components/ModelThumb.vue'
 import ModelPicker from '../components/ModelPicker.vue'
 import SereneViewer from '../components/SereneViewer.vue'
 import PromptBox from '../components/PromptBox.vue'
+import LoraCardDialog from '../components/LoraCardDialog.vue'
+import { cardOf, cardPicture, isIn, putIn, shared, takeOut } from '../lib/loraCards'
 import { effectivePrompt, parseTagList, promptText, splitTags, tagKey } from '../lib/prompt'
+import { openRetouch } from '../lib/retouch'
+import { fillIn, firstTry, heldInstalls, installRow, installSize, notShown, stillMissing } from '../lib/missing'
 import { openTabs, addTab, duplicateTab, closeTab, restoreTab, renameTab, moveTab, tabLabel, isEmptyForm } from '../lib/tabs'
 
 // One screen for every image model: settings on the left, pictures on the right. Pick a model, type,
@@ -133,22 +138,58 @@ const modelItems = computed(() => models.value.map((m) => {
     group: families.value[m.family]?.label || 'Other models (choose the type after picking)' }
 }))
 const pickedItem = computed(() => (f.model ? modelItems.value.find((i) => i.name === f.model) : null))
+const card = (name) => cardOf(app.loraCards, name) // a LoRA's thumbnail and default prompt
 const loraItems = computed(() => (opts.value?.loras || []).filter((n) => n !== fam.value?.fast_lora && !String(n).endsWith(`/${fam.value?.fast_lora}`)).map((name) => {
   const item = lib(name)
   const base = item?.base_model || ''
   const b = famOfBase(base)
-  return { name, title: item?.name || short(name), sub: base || short(name), category: 'loras', item, base, words: item?.trigger_words || [],
+  const c = card(name)
+  return { name, title: item?.name || short(name), sub: base || short(name), category: 'loras', item, base, picture: cardPicture(c), mature: !!c?.mature, words: item?.trigger_words || [],
     fits: b && familyId.value ? b === familyId.value : null }
 }))
 const pickers = reactive({ model: false, lora: false })
 const lorasOn = computed(() => f.loras.filter((l) => l.on !== false).length)
 function toggleLora(l) {
   const i = f.loras.findIndex((x) => x.name === l.name)
-  if (i >= 0) return f.loras.splice(i, 1)
-  f.loras.push({ name: l.name, strength: 0.8, title: l.title, on: true, tags: true })
+  if (i >= 0) return removeLora(i)
+  const c = card(l.name)
+  f.loras.push({ name: l.name, strength: c?.strength ?? 0.8, title: l.title, on: true, tags: true })
+  if (c?.prompt) return useDefault(f.loras[f.loras.length - 1])
   const missing = (l.words || []).filter((w) => !f.prompt.includes(w))
   if (missing.length) f.prompt = `${missing.join(', ')}${f.prompt ? `, ${f.prompt}` : ''}`
 }
+/** Puts a LoRA's default prompt in (and its negative when yours is empty), and remembers what was put in. */
+function useDefault(l) {
+  const c = card(l.name)
+  if (!c?.prompt) return
+  const r = putIn(takeOut(f.prompt, l.added), c.prompt)
+  Object.assign(l, { added: r.added })
+  f.prompt = r.prompt
+  if (c.negative && !f.negative.trim()) {
+    f.negative = c.negative
+    l.addedNegative = c.negative
+  }
+}
+/** Takes a LoRA off, with the default prompt it brought (text changed by hand stays). */
+function removeLora(i) {
+  const [l] = f.loras.splice(i, 1)
+  const left = takeOut(f.prompt, l.added)
+  if (left !== f.prompt) {
+    f.prompt = left
+    for (const o of f.loras) if (o.added) f.prompt = putIn(f.prompt, shared(l.added, card(o.name)?.prompt)).prompt // 1girl, solo: theirs too
+  }
+  if (l.addedNegative && f.negative === l.addedNegative) f.negative = ''
+}
+// the dialog for a LoRA's thumbnail and default prompt: from its row, or from a result to copy its look from
+const look = reactive({ open: false, lora: null, from: null })
+const editLook = (l) => Object.assign(look, { open: true, lora: { name: l.name, title: l.title }, from: null })
+function lookFrom(t, l) {
+  viewing.value = -1
+  const r = t.job.req || {}
+  Object.assign(look, { open: true, lora: { name: l.name, title: lib(l.name)?.name || short(l.name) },
+    from: { prompt: r.source?.prompt ?? r.prompt, negative: r.source?.negative ?? '', strength: l.strength, picture: t } })
+}
+const lookCurrent = computed(() => ({ prompt: f.prompt, negative: f.negative, strength: f.loras.find((l) => l.name === look.lora?.name)?.strength }))
 
 // ---- tags: the Danbooru list for autocomplete, and each LoRA's own tags ---------------------------------------
 // A LoRA's own tags are the words it was trained on that Danbooru does not know (its trigger and concept
@@ -328,6 +369,7 @@ async function addReference(file) {
   const name = await send(file, 'reference')
   if (name) f.references.push(name)
 }
+const inputView = (v) => ({ filename: String(v).split('/').pop(), subfolder: String(v).split('/').slice(0, -1).join('/'), type: 'input' })
 const canImage = computed(() => !!fam.value && (fam.value.img2img || fam.value.edit))
 const referenceLabel = computed(() => ({ krea2: 'Style reference', qwen21: 'Reference pictures (people, objects, style)', moss: 'Reference pictures', ipadapter: 'Style / character reference (IP-Adapter)' })[fam.value?.reference] || '')
 
@@ -438,7 +480,7 @@ async function generate(kind = 'generate') {
 // with Shift it ideates. Not while a picker, the mask painter or the viewer is open.
 onKeyStroke('Enter', (e) => {
   if (!(e.ctrlKey || e.metaKey) || e.altKey || e.repeat) return
-  if (pickers.model || pickers.lora || painter.value || viewing.value >= 0 || !opts.value || running.value) return
+  if (pickers.model || pickers.lora || look.open || painter.value || viewing.value >= 0 || !opts.value || running.value) return
   e.preventDefault()
   generate(e.shiftKey && !f.edit ? 'ideate' : 'generate')
 })
@@ -659,20 +701,21 @@ const SOURCE = {
   comfyui: 'Made in ComfyUI: read from the workflow saved in it.',
   a1111: 'Made in A1111, Forge or Civitai: read from its parameters.',
 }
+async function readSettings(file, path) {
+  if (path) return api.post('serene/settings', { path })
+  const fd = new FormData()
+  fd.append('file', file, file.name || 'picture.png')
+  const res = await fetch(api.url('serene/settings'), { method: 'POST', body: fd })
+  const data = await res.json().catch(() => ({}))
+  if (!res.ok) throw new Error(data.error || res.statusText)
+  return data
+}
 /** From a picture on this device (`file`), or one in the gallery (`path`: read on the instance, nothing is sent up). */
 async function loadSettings(file, path = '') {
   if (!file && !path) return
   busy.value = 'settings'
   try {
-    let data
-    if (path) data = await api.post('serene/settings', { path })
-    else {
-      const fd = new FormData()
-      fd.append('file', file, file.name || 'picture.png')
-      const res = await fetch(api.url('serene/settings'), { method: 'POST', body: fd })
-      data = await res.json().catch(() => ({}))
-      if (!res.ok) throw new Error(data.error || res.statusText)
-    }
+    const data = await readSettings(file, path)
     const was = tabs.active
     const from = tabForLoading() ? was : '' // a tab of its own, unless this one has nothing in it yet
     const undo = copyOf(f)
@@ -680,7 +723,11 @@ async function loadSettings(file, path = '') {
     if (loaded.value?.url) URL.revokeObjectURL(loaded.value.url)
     const picture = path ? { name: path.split('/').pop(), view: galleryView(path), url: api.url('gallery/thumb', { path }) }
       : { name: file.name || 'the picture', file, url: URL.createObjectURL(file) }
-    loaded.value = { ...picture, source: data.source, notes: data.notes || [], undo, from }
+    loaded.value = { ...picture, path, source: data.source, notes: data.notes || [], undo, from, install: null }
+    if (data.missing?.length) {
+      loaded.value.install = { state: 'looking', files: [], error: '', missing: data.missing, first: firstTry(data.settings || {}, f), want: data.settings || {} }
+      findMissing(loaded.value)
+    }
   } catch (e) {
     app.toast('No settings read', 'error', e.message)
   } finally {
@@ -698,6 +745,94 @@ function closeLoaded() {
   if (loaded.value?.url) URL.revokeObjectURL(loaded.value.url)
   loaded.value = null
 }
+
+// ---- Install missing: the files a loaded picture needs and this instance lacks (picture_models.py, lib/missing.js) --
+// loaded.install = {state: looking | ready | installing | filling, files: [a file to get, with its task and `on`],
+//   missing: what the picture said, first: what could be filled in at once, want: its settings, error, free}
+/** Where each can be downloaded. Nothing is downloaded until Install is pressed. */
+async function findMissing(rec) {
+  const it = rec.install
+  Object.assign(it, { state: 'looking', error: '' })
+  try {
+    const r = await api.post('serene/settings/missing', { missing: it.missing, fast: !!it.want.fast, references: !!it.want.references?.length })
+    it.files = r.files.map((x) => ({ ...x, on: x.status === 'found', task: '', error: '' }))
+    it.free = r.disk_free
+    it.indexing = !!r.still_indexing
+  } catch (e) {
+    it.error = e.message
+  }
+  it.state = 'ready'
+}
+async function installMissing() {
+  const it = loaded.value?.install
+  const files = it?.files.filter((x) => x.on && x.fix) || []
+  if (!files.length) return
+  for (const x of files) Object.assign(x, { task: '', error: '' })
+  Object.assign(it, { state: 'installing', error: '' })
+  const errors = []
+  await Promise.all(files.map(async (x) => { // one request each: which download is whose is then certain
+    try {
+      const r = await api.post('fix/apply', { models: [{ name: x.name, filename: x.name, category: x.category, fix: x.fix }] })
+      if (r.errors?.length) throw new Error(r.errors[0].error)
+      const t = r.tasks[0]
+      if (!app.downloads[t.id]) app.downloads[t.id] = t
+      x.task = t.id
+    } catch (e) {
+      x.error = e.message
+      errors.push(e.message)
+    }
+  }))
+  if (errors.length === files.length) Object.assign(it, { state: 'ready', error: errors[0] })
+}
+/** The downloads are over (done, failed or cancelled): the picture is read again and what was missing is filled in.
+ *  What was typed or changed meanwhile stays. */
+async function fillMissing(rec) {
+  const it = rec.install
+  it.state = 'filling'
+  for (const x of it.files) {
+    const t = x.task && app.downloads[x.task]
+    if (t && (t.status === 'failed' || t.status === 'cancelled')) x.error = t.error || 'The download was cancelled.'
+  }
+  try {
+    const [o, data] = await Promise.all([api.get('serene'), readSettings(rec.file, rec.path)])
+    if (gone || loaded.value !== rec) return (it.state = 'installing') // another tab or screen came into view: again when this one is back
+    opts.value = o
+    const model = it.files.find((x) => x.kind === 'model')
+    const n = fillIn(f, data.settings || {}, it.first, { models: models.value, families: families.value, family: model?.family, title: (name) => lib(name)?.name || short(name) })
+    it.first = firstTry(data.settings || {}, f, it.first)
+    rec.notes = data.notes || []
+    it.missing = data.missing || []
+    it.files = stillMissing(it.files, it.missing)
+    if (!it.files.length) {
+      rec.install = null
+      app.toast('Everything the picture needs is installed', 'success', 'Its settings are filled in.')
+    } else {
+      it.state = 'ready'
+      if (n) app.toast('Filled in what was installed', 'success')
+    }
+  } catch (e) {
+    Object.assign(it, { state: 'ready', error: `Installed, but the picture couldn't be read again: ${e.message}. Load it once more.` })
+  }
+}
+/** Reads the picture again (files may have been installed another way) and looks for what is still missing. */
+async function lookAgain(rec) {
+  await fillMissing(rec)
+  if (rec.install?.state === 'ready' && !rec.install.error) findMissing(rec)
+}
+const installRows = computed(() => (loaded.value?.install?.files || []).map((x) => installRow(x, app.downloads[x.task], ACTIVE)))
+const installPicked = computed(() => installSize(loaded.value?.install?.files || [], loaded.value?.install?.free))
+const loadedNotes = computed(() => (loaded.value ? notShown(loaded.value.notes, loaded.value.install) : []))
+const installsOver = computed(() => {
+  const it = loaded.value?.install
+  if (it?.state !== 'installing') return false
+  const tasks = it.files.filter((x) => x.task)
+  return tasks.length > 0 && it.files.every((x) => !x.on || x.task || x.error) && tasks.every((x) => !ACTIVE.has(app.downloads[x.task]?.status))
+})
+watch([installsOver, loaded], ([over]) => { if (over) fillMissing(loaded.value) })
+async function searchMissing(x) {
+  const { q } = await api.get('fix/search-hint', { filename: x.name }).catch(() => ({ q: x.name }))
+  go('discover', { q, source: 'civitai' })
+}
 async function startFromLoaded() {
   const { file, view } = loaded.value || {}
   if (view) return use({ file: { view }, url: viewUrl(view) }, 'image') // a gallery picture: copied on the instance
@@ -709,6 +844,19 @@ async function startFromLoaded() {
 // ---- tabs: several forms side by side (lib/tabs.js) -----------------------------------------------------------------
 const kept = new Map() // tab id -> what a tab shows that isn't saved: {open, sizeFromImage, loaded}
 const closed = ref(null) // the tab just closed, for Undo: {tab, index}
+// a picture whose files are still missing or downloading is kept while another screen is open (lib/missing.js)
+for (const [id, rec] of heldInstalls) {
+  if (id === tabs.active) loaded.value = rec
+  else if (tabs.tabs.some((t) => t.id === id)) kept.set(id, { open: sections(), sizeFromImage: false, loaded: rec })
+}
+heldInstalls.clear()
+let gone = false
+onUnmounted(() => {
+  gone = true
+  for (const [id, rec] of [[tabs.active, loaded.value], ...[...kept].filter(([k]) => k !== tabs.active).map(([k, v]) => [k, v.loaded])]) {
+    if (rec?.install) heldInstalls.set(id, rec)
+  }
+})
 let closedTimer = null
 const titleOf = (name) => (name ? lib(name)?.name || short(name) : '')
 const labelOf = (t) => (t.id === tabs.active ? tabLabel({ name: t.name, form: f }, titleOf(f.model)) : tabLabel(t, titleOf(t.form.model)))
@@ -838,6 +986,7 @@ const turboNew = computed(() => {
 })
 const tileMenu = (t) => [
   t.job.draft && { label: 'Keep (full quality)', icon: Check, onSelect: () => keep(t) },
+  !t.job.draft && { label: 'Retouch (new tab)', icon: Wand2, onSelect: () => openRetouch({ view: t.file.view }) },
   tileFam(t)?.img2img && !t.job.draft && { label: 'Upscale ×1.5', icon: Maximize2, onSelect: () => upscale(t, 1.5) },
   tileFam(t)?.img2img && !t.job.draft && { label: 'Upscale ×2', icon: Maximize2, onSelect: () => upscale(t, 2) },
   { separator: true },
@@ -845,6 +994,7 @@ const tileMenu = (t) => [
   opts.value?.edit_model && { label: 'Edit this', icon: PencilLine, onSelect: () => use(t, 'edit') },
   fam.value?.reference && { label: 'Use as reference', icon: Images, onSelect: () => use(t, 'reference') },
   { label: 'Use its settings and seed', icon: Shuffle, onSelect: () => useSettings(t) },
+  ...(t.job.draft ? [] : t.job.req?.loras || []).map((l) => ({ label: `Make this ${lib(l.name)?.name || short(l.name)}'s look`, icon: Layers, onSelect: () => lookFrom(t, l) })),
   { label: 'Save', icon: Download, onSelect: () => Object.assign(document.createElement('a'), { href: t.url, download: t.file.filename }).click() },
 ].filter(Boolean)
 
@@ -949,12 +1099,13 @@ async function setHighvram(on) {
             <h1 class="text-[15px] font-semibold leading-tight">Serene</h1>
             <p class="truncate text-xs text-fg2">Any model, any LoRAs, every tool</p>
           </div>
-          <label v-if="opts && models.length" class="inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-md px-2.5 text-xs font-medium text-fg2 hover:bg-hover hover:text-fg"
+          <label v-if="opts" class="inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-md px-2.5 text-xs font-medium text-fg2 hover:bg-hover hover:text-fg"
                  title="Load the settings a picture was made with: Serene, ComfyUI, A1111, Forge or Civitai pictures. You can also drop one here."
                  @dragover.prevent @drop.prevent="loadSettings($event.dataTransfer.files[0])">
             <LoaderCircle v-if="busy === 'settings'" class="size-4 animate-spin" /><ImageUp v-else class="size-4" /> From a picture
             <input type="file" class="sr-only" accept="image/png,image/jpeg,image/webp" @change="loadSettings($event.target.files[0]); $event.target.value = ''" />
           </label>
+          <Btn size="sm" variant="ghost" title="Fix or redraw parts of a finished picture, in a new tab" @click="openRetouch()"><Wand2 class="size-4" /> Retouch</Btn>
           <Btn size="sm" variant="ghost" title="Train a LoRA" @click="go('train')"><GraduationCap class="size-4" /> Train</Btn>
         </header>
 
@@ -965,8 +1116,37 @@ async function setHighvram(on) {
               <p class="min-w-0 flex-1 truncate font-medium">Settings from {{ loaded.name }}</p>
               <button class="rounded p-0.5 text-fg2 hover:bg-hover hover:text-fg" aria-label="Close" @click="closeLoaded"><X class="size-3.5" /></button>
             </div>
-            <p class="text-fg2">{{ SOURCE[loaded.source] || 'Read from the picture.' }}<template v-if="loaded.from"> Opened in a tab of its own.</template></p>
-            <p v-for="n in loaded.notes" :key="n" class="mt-0.5 text-warn">{{ n }}</p>
+            <p class="text-fg2">{{ loaded.install && loaded.source === 'serene' ? 'Made in Serene: its settings are back, except the files below.' : SOURCE[loaded.source] || 'Read from the picture.' }}<template v-if="loaded.from"> Opened in a tab of its own.</template></p>
+            <p v-for="n in loadedNotes" :key="n" class="mt-0.5 text-warn">{{ n }}</p>
+            <div v-if="loaded.install" class="mt-2 rounded-lg border border-subtle bg-panel p-2">
+              <p v-if="loaded.install.state === 'looking'" class="flex items-center gap-1.5 text-fg2"><LoaderCircle class="size-3.5 animate-spin" /> Finding downloads for what isn't on this instance ({{ loaded.install.missing.length }})…</p>
+              <template v-else>
+                <p class="mb-1 font-medium">Not on this instance</p>
+                <ul class="space-y-1.5">
+                  <li v-for="(r, i) in installRows" :key="r.key">
+                    <label class="flex items-start gap-2" :class="r.can && !r.busy && 'cursor-pointer'">
+                      <input v-model="loaded.install.files[i].on" type="checkbox" class="mt-0.5 size-3.5 shrink-0 accent-[var(--primary)]"
+                             :disabled="!r.can || loaded.install.state !== 'ready'" :aria-label="`Install ${r.name}`" />
+                      <span class="min-w-0 flex-1"><span class="block truncate" :title="r.title">{{ r.name }}</span><span class="block text-muted">{{ r.detail }}</span></span>
+                      <span class="shrink-0 text-fg2">{{ r.right }}</span>
+                    </label>
+                    <p v-if="r.note" class="ml-[22px] text-warn">{{ r.note }}
+                      <a v-if="r.page" class="underline" :href="r.page" target="_blank" rel="noopener">See its page</a>
+                      <button v-else-if="!r.can" class="underline" @click="searchMissing(loaded.install.files[i])">Search in Discover</button></p>
+                    <Bar v-if="r.busy" class="ml-[22px] mt-1" :value="r.percent" />
+                  </li>
+                </ul>
+                <p v-if="loaded.install.error" class="mt-1.5 text-danger-hover">{{ loaded.install.error }}</p>
+                <p v-if="!installPicked.fits" class="mt-1.5 text-warn">Not enough disk space: {{ bytes(loaded.install.free) }} free.</p>
+                <p v-if="loaded.install.state === 'installing'" class="mt-1.5 text-fg2">The settings fill in by themselves when these are done. You can use other screens meanwhile.</p>
+                <p v-else-if="loaded.install.state === 'filling'" class="mt-1.5 flex items-center gap-1.5 text-fg2"><LoaderCircle class="size-3.5 animate-spin" /> Filling in the settings…</p>
+                <div v-else class="mt-2 flex flex-wrap gap-1.5">
+                  <Btn v-if="installPicked.count" size="sm" variant="primary" :disabled="!installPicked.fits" @click="installMissing"><Download class="size-3.5" /> Install {{ installPicked.count }} missing<span v-if="installPicked.bytes" class="opacity-80">· {{ bytes(installPicked.bytes) }}</span></Btn>
+                  <Btn v-if="loaded.install.error || installRows.some((r) => !r.can)" size="sm" variant="ghost" @click="lookAgain(loaded)">Look again</Btn>
+                </div>
+                <p v-if="loaded.install.indexing && installRows.some((r) => !r.can)" class="mt-1.5 text-muted">The list of Hugging Face files is still loading on this new instance: looking again in a minute may find more.</p>
+              </template>
+            </div>
             <div class="mt-1.5 flex flex-wrap gap-1.5">
               <Btn v-if="canImage" size="sm" @click="startFromLoaded"><ImagePlus class="size-3.5" /> Start from this picture too</Btn>
               <Btn size="sm" variant="ghost" @click="undoLoad"><Undo2 class="size-3.5" /> Undo</Btn>
@@ -1138,7 +1318,7 @@ async function setHighvram(on) {
             </div>
             <ul v-if="f.loras.length" class="space-y-1.5">
               <li v-for="(l, i) in f.loras" :key="l.name" class="flex gap-2.5 rounded-xl border border-subtle bg-card p-1.5 transition-opacity">
-                <ModelThumb :src="lib(l.name)?.preview" :mature="lib(l.name)?.preview_mature" category="loras" :alt="l.title" :item="lib(l.name) || { name: l.title }"
+                <ModelThumb :src="cardPicture(card(l.name)) || lib(l.name)?.preview" :mature="cardPicture(card(l.name)) ? card(l.name).mature : lib(l.name)?.preview_mature" category="loras" :alt="l.title" :item="lib(l.name) || { name: l.title }"
                             :width="120" small class="aspect-[4/5] w-11 shrink-0 overflow-hidden rounded-lg transition" :class="l.on === false && 'opacity-40 grayscale'" />
                 <div class="min-w-0 flex-1">
                   <div class="flex items-start gap-1.5">
@@ -1148,12 +1328,21 @@ async function setHighvram(on) {
                             class="relative mt-0.5 h-4 w-7 shrink-0 rounded-full transition-colors" :class="l.on === false ? 'bg-selected' : 'bg-primary'" @click="l.on = l.on === false">
                       <span class="absolute top-0.5 size-3 rounded-full bg-white shadow transition-[left]" :class="l.on === false ? 'left-0.5' : 'left-[14px]'" />
                     </button>
-                    <button class="rounded p-0.5 text-fg2 hover:bg-hover hover:text-fg" :aria-label="`Remove ${l.title}`" @click="f.loras.splice(i, 1)"><X class="size-3.5" /></button>
+                    <button class="rounded p-0.5 text-fg2 hover:bg-hover hover:text-fg" :aria-label="`Remove ${l.title}`" @click="removeLora(i)"><X class="size-3.5" /></button>
                   </div>
                   <label class="mt-1 flex items-center gap-2 text-[11px] text-fg2" :class="l.on === false && 'opacity-50'">
                     <input v-model.number="l.strength" type="range" min="-1" max="2" step="0.05" class="min-w-0 flex-1 accent-[var(--primary)]" :aria-label="`${l.title} strength`" />
                     <input v-model.number="l.strength" type="number" step="0.05" class="h-6 w-14 rounded border border-subtle bg-panel px-1 text-right tabular" aria-label="Strength" />
                   </label>
+                  <div class="mt-1.5 flex flex-wrap items-center gap-1">
+                    <button v-if="card(l.name)?.prompt" class="flex h-5 items-center gap-1 rounded-md bg-primary-soft px-1.5 text-[11px] font-medium text-primary-hover disabled:bg-selected disabled:text-muted"
+                            :disabled="isIn(f.prompt, card(l.name).prompt)" :title="card(l.name).prompt" @click="useDefault(l)">
+                      <Check v-if="isIn(f.prompt, card(l.name).prompt)" class="size-3" /> {{ isIn(f.prompt, card(l.name).prompt) ? 'Default prompt in' : 'Put default prompt in' }}
+                    </button>
+                    <button class="flex h-5 items-center gap-1 rounded-md border border-subtle px-1.5 text-[11px] text-fg2 hover:text-fg" @click="editLook(l)">
+                      <PencilLine class="size-3" /> {{ card(l.name) ? 'Thumbnail and prompt' : 'Set thumbnail and prompt' }}
+                    </button>
+                  </div>
                   <div v-if="loraTags[i]?.tags.length" class="mt-1.5 flex flex-wrap items-center gap-1">
                     <button role="switch" :aria-checked="loraTags[i].on" :aria-label="`${l.title} tags in the prompt`" :disabled="l.on === false"
                             :title="l.on === false ? 'The LoRA is off, so its tags are left out too.' : l.tags === false ? 'Tags off: left out of the prompt. Click to use them.' : 'Tags on. Click to leave them out of the prompt.'"
@@ -1205,6 +1394,7 @@ async function setHighvram(on) {
                     <div class="flex flex-wrap gap-1.5">
                       <Btn size="sm" :variant="f.mask ? 'primary' : 'secondary'" @click="painter = true"><Brush class="size-3.5" /> {{ f.mask ? 'Repaint mask' : 'Paint a mask' }}</Btn>
                       <Btn v-if="f.mask" size="sm" variant="ghost" @click="f.mask = ''">No mask</Btn>
+                      <Btn size="sm" title="Fix parts of it at full detail in a new tab: each part is enlarged, redrawn and blended back" @click="openRetouch({ view: inputView(f.image) })"><Wand2 class="size-3.5" /> Retouch</Btn>
                       <Btn size="sm" variant="ghost" @click="clearImage"><Trash2 class="size-3.5" /> Remove</Btn>
                     </div>
                     <p class="text-[11px] text-muted">{{ f.mask ? 'Only the painted part is made again.' : 'Low: stays close to the picture. High: mostly new.' }}</p>
@@ -1522,6 +1712,7 @@ async function setHighvram(on) {
             <div class="absolute inset-x-0 bottom-0 flex items-center gap-1 bg-gradient-to-t from-black/70 to-transparent p-1.5 pt-6 opacity-0 transition-opacity focus-within:opacity-100 group-hover:opacity-100 max-lg:opacity-100">
               <button v-if="t.job.draft" class="flex h-7 items-center gap-1 rounded-md bg-primary px-2 text-xs font-medium text-white hover:bg-primary-hover" @click="keep(t)"><Check class="size-3.5" /> Keep</button>
               <button v-else-if="tileFam(t)?.img2img" class="flex h-7 items-center gap-1 rounded-md bg-black/60 px-2 text-xs font-medium text-white backdrop-blur hover:bg-black/80" @click="upscale(t, 1.5)"><Maximize2 class="size-3.5" /> Upscale</button>
+              <button v-if="!t.job.draft" class="flex size-7 items-center justify-center rounded-md bg-black/60 text-white backdrop-blur hover:bg-black/80" aria-label="Retouch in a new tab" title="Retouch: fix or redraw parts of it, in a new tab" @click="openRetouch({ view: t.file.view })"><Wand2 class="size-3.5" /></button>
               <span class="flex-1" />
               <span class="rounded-md bg-black/60 backdrop-blur [&_button]:text-white [&_button:hover]:bg-black/40"><Menu :items="tileMenu(t)" label="Result actions" /></span>
             </div>
@@ -1539,8 +1730,9 @@ async function setHighvram(on) {
                  :items="loraItems" :selected="f.loras.map((l) => l.name)" multiple empty="No LoRA installed on this instance." @toggle="toggleLora">
       <template #empty><a class="text-primary underline" href="#/suggested">Find some in Suggested</a></template>
     </ModelPicker>
+    <LoraCardDialog v-model:open="look.open" :lora="look.lora" :from="look.from" :current="look.from ? null : lookCurrent" :results="doneTiles" />
     <MaskPainter v-model:open="painter" :src="f.image ? src(f.image) : ''" @done="maskDone" />
     <SereneViewer v-model:index="viewing" :items="doneTiles" :can-upscale="!!(doneTiles[viewing] && tileFam(doneTiles[viewing])?.img2img)"
-                  :can-reference="!!fam?.reference" :can-edit="!!opts?.edit_model" @keep="keep" @upscale="upscale" @use="use" @settings="useSettings" />
+                  :can-reference="!!fam?.reference" :can-edit="!!opts?.edit_model" @keep="keep" @upscale="upscale" @use="use" @settings="useSettings" @look="lookFrom" />
   </div>
 </template>

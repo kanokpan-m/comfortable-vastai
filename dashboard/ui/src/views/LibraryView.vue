@@ -8,6 +8,7 @@ import { api } from '../lib/api'
 import { bytes, pct } from '../lib/format'
 import { route, go } from '../lib/route'
 import { useApp } from '../stores/app'
+import { cardOf, cardPicture } from '../lib/loraCards'
 import Btn from '../components/ui/Btn.vue'
 import TextInput from '../components/ui/TextInput.vue'
 import Picker from '../components/ui/Picker.vue'
@@ -23,6 +24,7 @@ import ConfirmDialog from '../components/ConfirmDialog.vue'
 import InstalledPanel from '../components/InstalledPanel.vue'
 
 const app = useApp()
+const cardPic = (item) => (item.category === 'loras' ? cardPicture(cardOf(app.loraCards, item.filename)) : '')
 const tab = computed(() => route.value.query.tab === 'installed' ? 'installed' : 'saved')
 const bundle = computed(() => route.value.query.bundle || '')
 const q = ref(route.value.query.q || '')
@@ -222,7 +224,7 @@ const setBundle = (b) => go('library', { bundle: b })
         <ul v-else class="grid grid-cols-2 gap-2 sm:grid-cols-[repeat(auto-fill,minmax(180px,1fr))] sm:gap-3">
           <li v-for="item in items" :key="item.id" class="group flex flex-col overflow-hidden rounded-xl border border-subtle bg-panel transition-colors hover:border-border">
             <button class="relative block text-left" :aria-label="`Edit ${item.name}`" @click="editItem = item; editOpen = true">
-              <ModelThumb :src="item.preview" :mature="item.preview_mature" :category="item.category" :alt="item.name" :item="item" class="aspect-[4/5] w-full">
+              <ModelThumb :src="cardPic(item) || item.preview" :mature="cardPic(item) ? cardOf(app.loraCards, item.filename).mature : item.preview_mature" :category="item.category" :alt="item.name" :item="item" class="aspect-[4/5] w-full">
                 <div class="absolute inset-x-0 top-0 flex justify-between p-2">
                   <span class="flex flex-wrap gap-1">
                     <Tag class="bg-black/60 text-white backdrop-blur">{{ app.categoryLabel(item.category) }}</Tag>

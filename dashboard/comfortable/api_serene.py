@@ -1,11 +1,13 @@
-"""Routes of the Serene screen (serene.py) and the LoRA trainer (trainer.py, kohya.py, bundles.py). Uploads,
+"""Routes of the Serene screen (serene.py) and the LoRA trainer (trainer.py, kohya.py, bundles.py, autotag.py). Uploads,
 job states, cancel and file views are the Create screen's (/api/create/upload, /jobs, /cancel, /view)."""
 import asyncio
+import time
 
 from aiohttp import web
 
-from . import bundles, create, gallery, picture_settings, prompt_tags, serene, speedup, system, trainer, turbo
+from . import autotag, bundles, catalog, config, create, gallery, lora_cards, picture_models, picture_settings, prompt_tags, retouch, serene, speedup, system, trainer, turbo
 from .api import _body, file_response, ok
+from .events import bus
 
 routes = web.RouteTableDef()
 
@@ -71,6 +73,70 @@ async def serene_lora_tags(request):
     return ok(prompt_tags.lora_tags(request.query.get("name", "")))
 
 
+@routes.get("/api/lora-cards")
+async def cards(request):
+    """Every LoRA card (lora_cards.py) by its id; `picture` is when its picture was set, 0 without one."""
+    return ok(await asyncio.to_thread(lora_cards.listing, request.app["store"]))
+
+
+@routes.get("/api/lora-cards/picture")
+async def card_picture(request):
+    """A card's picture: ?name=<LoRA file>. ?v=<card.picture> lets browsers keep it."""
+    data = await asyncio.to_thread(lora_cards.picture, request.app["store"], request.query.get("name", ""))
+    keep = "private, max-age=31536000, immutable" if request.query.get("v") else "no-cache"
+    return web.Response(body=data, content_type="image/webp", headers={"Cache-Control": keep})
+
+
+@routes.get("/api/lora-cards/starter")
+async def card_starter(request):
+    """A first prompt for a LoRA from its training tags, to edit: ?name=<file under models/loras>."""
+    tags = await asyncio.to_thread(prompt_tags.lora_tags, request.query.get("name", ""))
+    return ok({"prompt": lora_cards.starter(tags["tags"])})
+
+
+async def _save_card(request, name, changes, picture=None):
+    card = await asyncio.to_thread(lora_cards.save, request.app["store"], name, changes, picture)
+    bus.publish("lora-cards", {"changed": [card["id"]]})
+    return ok(lora_cards.public(card))
+
+
+@routes.put("/api/lora-cards")
+async def card_save(request):
+    """{name, prompt?, negative?, strength?, title?, mature?} and, for its picture, one of view (a result),
+    path (a gallery picture) or picture: "" (take it off). Fields left out stay as they are."""
+    b = await _body(request)
+    picture = None
+    if b.get("view"):
+        _, picture = await create.view(b["view"])
+    elif b.get("path"):
+        picture = await asyncio.to_thread(gallery.file_path(str(b["path"])).read_bytes)
+    elif b.get("picture") == "":
+        picture = b""
+    return await _save_card(request, b.get("name"), b, picture)
+
+
+@routes.post("/api/lora-cards/picture")
+async def card_upload(request):
+    """A picture from this device: ?name=<LoRA file>, the picture as multipart field 'file'."""
+    reader = await request.multipart()
+    field = await reader.next()
+    while field is not None and field.name != "file":
+        field = await reader.next()
+    if field is None:
+        raise ValueError("Send the picture as a multipart field named 'file'")
+    data = bytes(await field.read())
+    if not data or len(data) > 64 << 20:
+        raise ValueError("That file is empty or too big to be a picture")
+    return await _save_card(request, request.query.get("name"), {}, data)
+
+
+@routes.delete("/api/lora-cards/{id}")
+async def card_delete(request):
+    await asyncio.to_thread(request.app["store"].delete, lora_cards.COLLECTION, request.match_info["id"])
+    bus.publish("lora-cards", {"deleted": [request.match_info["id"]]})
+    return ok()
+
+
 @routes.get("/api/serene/turbo")
 async def serene_turbo(request):
     return ok(turbo.status())
@@ -128,6 +194,19 @@ async def serene_settings(request):
     return ok(await asyncio.to_thread(picture_settings.read, data, name, serene._installed(), library))
 
 
+@routes.post("/api/serene/settings/missing")
+async def serene_settings_missing(request):
+    """Where to download what a picture's settings need and this instance lacks. Body: {missing: the list
+    /api/serene/settings gave, fast?, references?}. Each file's `fix` is what /api/fix/apply takes."""
+    b = await _body(request)
+    store = request.app["store"]
+
+    def work():
+        return picture_models.find(b.get("missing") or [], store.all("library"), catalog.current(store), store.settings(),
+                                   serene._installed(), bool(b.get("fast")), bool(b.get("references")))
+    return ok(await asyncio.to_thread(work))
+
+
 @routes.post("/api/serene/turbo/hub")
 async def serene_turbo_hub(request):
     """The hub on the PC calling in: {dir, copied}. Answers with the run's state."""
@@ -138,6 +217,40 @@ async def serene_turbo_hub(request):
 async def serene_turbo_downloaded(request):
     """The hub has every picture of run `run`: {run, count}."""
     return ok(turbo.downloaded(await _body(request)))
+
+
+# ---- Retouch: parts of a finished picture redrawn, in a tab of its own (retouch.py) --------------------------
+@routes.post("/api/serene/retouch/start")
+async def retouch_start(request):
+    """{path: a gallery picture} or {view: a result or an upload}: its working copy and the settings it was made with."""
+    library = request.app["store"].all("library") if "store" in request.app else []
+    return ok(await retouch.start(await _body(request), library))
+
+
+@routes.post("/api/serene/retouch/find")
+async def retouch_find(request):
+    """{value, detector, threshold}: a job whose picture is a mask of what the detector found."""
+    return ok(await retouch.find(await _body(request)))
+
+
+@routes.post("/api/serene/retouch/run")
+async def retouch_run(request):
+    """{value, mask, spots, request, count, soft, hold}: one job per painted spot, each giving `count` versions."""
+    return ok(await retouch.run(await _body(request)))
+
+
+@routes.post("/api/serene/retouch/apply")
+async def retouch_apply(request):
+    """{value, name, patches: [{view, mask, box}], opacity}: the picked versions blended in, as a new working copy."""
+    return ok(await retouch.apply(await _body(request)))
+
+
+@routes.post("/api/serene/retouch/save")
+async def retouch_save(request):
+    """{value, name}: the working copy as a new picture in output/serene (the gallery)."""
+    saved = await retouch.save(await _body(request))
+    bus.publish("outputs", {})
+    return ok(saved)
 
 
 @routes.get("/api/serene/speed")
@@ -155,7 +268,7 @@ async def serene_speed_apply(request):
 @routes.get("/api/train")
 async def train_home(request):
     return ok({"datasets": trainer.datasets(), "bundles": trainer.bundle_list(), "runs": await trainer.runs(),
-               "defaults": trainer.defaults()})
+               "defaults": trainer.defaults(), "pipeline": trainer.PIPELINE, "options": trainer.options()})
 
 
 async def _receive(request, dest, limit):
@@ -220,6 +333,20 @@ async def train_dataset(request):
     return ok(trainer.dataset(request.match_info["name"]))
 
 
+@routes.get("/api/train/datasets/{name}/zip")
+async def train_dataset_zip(request):
+    """The dataset's pictures and captions as one zip, to keep or to upload on another instance."""
+    path = await asyncio.to_thread(trainer.zip_dataset, request.match_info["name"])
+    return file_response(path, headers={"Content-Disposition": f'attachment; filename="{path.name}"', "Cache-Control": "no-store"})
+
+
+@routes.post("/api/train/datasets/{name}/captions/edit")
+async def train_captions_edit(request):
+    """Bulk caption edits: {add: "tag, tag", where: "end" | "front"} and/or {find: "tag", replace: "tag" or ""}."""
+    b = await _body(request)
+    return ok(trainer.edit_captions(request.match_info["name"], b.get("find"), b.get("replace"), b.get("add"), b.get("where") or "end"))
+
+
 @routes.delete("/api/train/datasets/{name}")
 async def train_dataset_delete(request):
     return ok(trainer.delete_dataset(request.match_info["name"]))
@@ -227,7 +354,8 @@ async def train_dataset_delete(request):
 
 @routes.post("/api/train/datasets/{name}/pictures")
 async def train_pictures_add(request):
-    """Multipart: any number of 'file' fields, optional 'resolution' and 'caption' fields before them."""
+    """Multipart: any number of 'file' fields (pictures, their .txt captions, or zips of both), optional 'resolution'
+    and 'caption' fields before them."""
     reader = await request.multipart()
     files, resolution, caption = [], 1024, ""
     while (field := await reader.next()) is not None:
@@ -242,12 +370,50 @@ async def train_pictures_add(request):
     return ok(await trainer.add_pictures(request.match_info["name"], files, resolution, caption))
 
 
+@routes.post("/api/train/datasets/{name}/import")
+async def train_dataset_import(request):
+    """A zip of pictures and their .txt captions as the raw body (streamed to disk, up to 4 GB), with ?resolution=
+    and ?caption= (for pictures without a caption file). Returns the dataset, like .../pictures."""
+    name = request.match_info["name"]
+    config.DATA_DIR.mkdir(parents=True, exist_ok=True)
+    tmp = config.DATA_DIR / f".import-{trainer.slug(name)}-{int(time.time() * 1000)}.zip"
+    try:
+        await _receive(request, tmp, 4 * 1024 ** 3)
+        return ok(await trainer.add_pictures(name, [], int(request.query.get("resolution") or 1024), request.query.get("caption") or "",
+                                             zip_paths=[tmp]))
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
 @routes.put("/api/train/datasets/{name}/caption")
 async def train_caption(request):
     b = await _body(request)
     if b.get("all"):
         return ok(trainer.caption_all(request.match_info["name"], b.get("caption"), b.get("mode") or "prefix"))
     return ok(trainer.set_caption(request.match_info["name"], b.get("file"), b.get("caption")))
+
+
+@routes.get("/api/train/datasets/{name}/autotag")
+async def train_autotag_status(request):
+    return ok(autotag.status(request.match_info["name"]))
+
+
+@routes.post("/api/train/datasets/{name}/autotag")
+async def train_autotag(request):
+    """Tag the pictures with the WD tagger and write the captions (autotag.py): {mode: replace | add | empty, trigger,
+    leave_out, threshold, characters, character_threshold, files}. Runs in the background; GET for progress."""
+    return ok(await autotag.start(request.match_info["name"], await _body(request)))
+
+
+@routes.post("/api/train/datasets/{name}/autotag/stop")
+async def train_autotag_stop(request):
+    return ok(await autotag.stop())
+
+
+@routes.post("/api/train/datasets/{name}/tags/remove")
+async def train_tags_remove(request):
+    """{"tags": [...]} taken out of every caption."""
+    return ok(autotag.remove_tags(request.match_info["name"], (await _body(request)).get("tags")))
 
 
 @routes.post("/api/train/datasets/{name}/delete")
@@ -290,6 +456,12 @@ async def train_run_details(request):
 async def train_run_command(request):
     """Run control: {"command": "sample" | "save" | "stop" | "pause" | "resume", ...}, done after the next step."""
     return ok(trainer.run_command(request.match_info["id"], await _body(request)))
+
+
+@routes.post("/api/train/runs/{id}/publish")
+async def train_run_publish(request):
+    """{"file": "<name>-step00000500.safetensors"}: copy that step checkpoint into models/loras to try it."""
+    return ok(await asyncio.to_thread(trainer.publish_checkpoint, request.match_info["id"], (await _body(request)).get("file")))
 
 
 @routes.get("/api/train/runs/{id}/files/{path:.+}")

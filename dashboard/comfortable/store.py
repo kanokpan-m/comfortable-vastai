@@ -3,7 +3,7 @@
 Schema v3, described in docs/database.md. One MongoDB database (COMFORTABLE_MONGO_DB, default
 "comfortable") holds:
 
-  user data, written here      settings, library, bundles, stars, benchmarks, hosts
+  user data, written here      settings, library, bundles, lora_cards, stars, benchmarks, hosts
   curated data, read here      catalog_categories, catalog_packs, catalog_workflows
                                (the "Suggested by AI" catalog, published with tools/catalog.py)
   meta                         {id: "schema", version: 3}, {id: "catalog", version, ...}
@@ -26,7 +26,7 @@ import time
 from . import config, schema
 from .util import log
 
-USER_COLLECTIONS = ("settings", "library", "bundles", "stars", "benchmarks", "hosts")
+USER_COLLECTIONS = ("settings", "library", "bundles", "lora_cards", "stars", "benchmarks", "hosts")
 CATALOG_COLLECTIONS = ("catalog_categories", "catalog_packs", "catalog_workflows")
 COLLECTIONS = USER_COLLECTIONS + CATALOG_COLLECTIONS + ("meta",)
 SYNC_INTERVAL = 15

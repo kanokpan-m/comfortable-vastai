@@ -54,7 +54,7 @@ function tap(i) {
             :class="isOn(i) ? 'border-primary ring-1 ring-primary' : 'border-subtle hover:border-border'"
             :aria-pressed="multiple ? isOn(i) : undefined" @click="tap(i)"
           >
-            <ModelThumb :src="i.item?.preview" :mature="i.item?.preview_mature" :category="i.category" :alt="i.title" :item="i.item || { name: i.title }" :width="300" class="aspect-[4/5] w-full">
+            <ModelThumb :src="i.picture || i.item?.preview" :mature="i.picture ? i.mature : i.item?.preview_mature" :category="i.category" :alt="i.title" :item="i.item || { name: i.title }" :width="300" class="aspect-[4/5] w-full">
               <div class="absolute inset-x-0 top-0 flex justify-between p-1.5">
                 <Tag v-if="i.fits === false" tone="warn" class="backdrop-blur">other base</Tag><span v-else />
                 <span v-if="multiple" class="flex size-6 items-center justify-center rounded-full border backdrop-blur"

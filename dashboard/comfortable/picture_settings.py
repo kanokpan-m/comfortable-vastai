@@ -8,7 +8,8 @@ Three kinds of picture carry them:
   * A1111, Forge, SD.Next and Civitai pictures: the "parameters" chunk (PNG) or EXIF UserComment (JPEG,
     WebP): the prompt with <lora:name:weight> tags, "Negative prompt:", then "Steps: 25, Sampler: ...".
 The model and LoRAs are then matched to files on this instance (exact path, then file name, then the
-library's names and hashes); what can't be matched is said in `notes`.
+library's names and hashes); what can't be matched is said in `notes`, and listed in `missing` for Serene's
+Install missing button (picture_models.py).
 """
 import io
 import json
@@ -414,19 +415,28 @@ def _input_file(folder, name):
         return False
 
 
-def resolve(s, have, library=(), inputs=None):
+def resolve(s, have, library=(), inputs=None, missing=None):
     """Matches the settings' model, LoRAs, ControlNets and VAE to this instance's files; returns (settings, notes).
-    `inputs` is ComfyUI's input folder: a control picture that isn't in it is left out and said."""
-    notes = []
+    `inputs` is ComfyUI's input folder: a control picture that isn't in it is left out and said.
+    `missing`, a list, gets an entry for every file that could be downloaded (picture_models.entry)."""
+    from . import picture_models
+    notes, fid = [], _family(s, library)
+
+    def gone(note, kind, name, category, **more):
+        notes.append(note)
+        if missing is not None and name:
+            missing.append(picture_models.entry(kind, name, category, note, **more))
     models = set(have.get("checkpoints", ())) | set(have.get("diffusion_models", ()))
     want, hint = s.get("model"), s.pop("model_hint", None)
-    hit = _match(want, models, library, s.pop("model_hash", None), hint)
+    model_hash = s.pop("model_hash", None)
+    hit = _match(want, models, library, model_hash, hint)
     if hit:
         s["model"] = hit
         s["folder"] = "checkpoints" if hit in have.get("checkpoints", ()) else "diffusion_models"
     else:
         if want or hint:
-            notes.append(f"The model {_stem(want) or hint} isn't on this instance: the one picked now is kept.")
+            gone(f"The model {_stem(want) or hint} isn't on this instance: the one picked now is kept.", "model", want or hint,
+                 str(s.get("folder") or ""), hash=model_hash, family=fid)
         s.pop("model", None)
         s.pop("folder", None)
         s.pop("family", None)
@@ -434,11 +444,12 @@ def resolve(s, have, library=(), inputs=None):
     loras = []
     for l in s.get("loras") or []:
         name = str(l.get("name") or "")
-        found = _match(name, have.get("loras", ()), library, hashes.get(_stem(name)) or hashes.get(name.lower()))
+        lora_hash = hashes.get(_stem(name)) or hashes.get(name.lower())
+        found = _match(name, have.get("loras", ()), library, lora_hash)
         if found:
             loras.append({**l, "name": found})
         else:
-            notes.append(f"LoRA {_stem(name)} isn't on this instance: left out.")
+            gone(f"LoRA {_stem(name)} isn't on this instance: left out.", "lora", name, "loras", hash=lora_hash)
     if "loras" in s:
         s["loras"] = loras
     control_models = set(have.get("controlnet", ())) | set(have.get("model_patches", ()))
@@ -449,7 +460,9 @@ def resolve(s, have, library=(), inputs=None):
         if found:
             c["model"] = found
         elif name:
-            notes.append(f"The ControlNet {_stem(name)} isn't on this instance: pick another for its control picture.")
+            patch = fid in ("zimage", "anima")  # their control files are model patches
+            gone(f"The ControlNet {_stem(name)} isn't on this instance: pick another for its control picture.", "controlnet", name,
+                 "model_patches" if patch else "controlnet")
             c.pop("model")
         image = str(c.get("image") or "")
         if not image:
@@ -465,7 +478,7 @@ def resolve(s, have, library=(), inputs=None):
         if v:
             s["vae"] = v
         else:
-            notes.append(f"The VAE {_stem(s['vae'])} isn't here: the usual one is used.")
+            gone(f"The VAE {_stem(s['vae'])} isn't here: the usual one is used.", "vae", s["vae"], "vae")
             s.pop("vae")
     return s, notes
 
@@ -491,8 +504,20 @@ def _own_files(s):
         s.pop("vae")
 
 
+def _family(s, library=()):
+    """The model family the settings are for, when they say the model's file (A1111's give only a name)."""
+    from . import serene
+    if s.get("family"):
+        return s["family"]
+    if not s.get("model"):
+        return None
+    file = str(s["model"]).replace("\\", "/").split("/")[-1].lower()
+    item = next((i for i in library if str(i.get("filename") or "").replace("\\", "/").split("/")[-1].lower() == file), {})
+    return serene.family_of(s["model"], str(s.get("folder") or ""), item.get("base_model") or "")
+
+
 def read(data, filename="", have=None, library=(), inputs=None):
-    """Everything Load settings needs: {"source", "settings", "notes", "size"} for one picture's bytes.
+    """Everything Load settings needs: {"source", "settings", "notes", "size", "missing"} for one picture's bytes.
     `inputs` is the folder control pictures are looked for in: ComfyUI's input folder unless given."""
     try:
         t = texts(data)
@@ -514,7 +539,7 @@ def read(data, filename="", have=None, library=(), inputs=None):
         settings, source = from_a1111(t["parameters"]), "a1111"
     if settings is None:
         raise ValueError(f"{filename or 'This picture'} carries no settings (none saved in it, or a site removed them)")
-    notes = []
+    notes, missing = [], []
     if settings.pop("from_picture", False):
         notes.append("It was made from a start picture: that picture isn't in the file, so this starts from an empty one.")
     if source != "serene":
@@ -523,12 +548,16 @@ def read(data, filename="", have=None, library=(), inputs=None):
         if inputs is None:
             from . import config
             inputs = config.COMFY_DIR / "input"
-        settings, more = resolve(settings, have, library, inputs if Path(inputs).is_dir() else None)
+        fid = _family(settings, library)
+        settings, more = resolve(settings, have, library, inputs if Path(inputs).is_dir() else None, missing)
         notes += more
+        if fid:
+            from . import picture_models
+            missing = picture_models.add_new(missing, picture_models.family_files(fid, have, settings.get("fast"), settings.get("references")))
     for k in ("steps", "seed", "width", "height"):
         if k in settings:
             try:
                 settings[k] = int(settings[k])
             except (TypeError, ValueError):
                 settings.pop(k)
-    return {"source": source, "settings": settings, "notes": notes, "size": size}
+    return {"source": source, "settings": settings, "notes": notes, "size": size, "missing": missing}

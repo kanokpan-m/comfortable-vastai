@@ -117,7 +117,7 @@ class OptionsAndCommand(unittest.TestCase):
         self.assertEqual(kohya.train_options({"rank": 999})["rank"], 128)
         self.assertEqual(kohya.train_options({"ema": {"sigma_rel": 0.1}, "save_every": 100})["ema"], 0.1)
         self.assertIsNone(kohya.train_options({"ema": True})["ema"])  # nothing to average without step checkpoints
-        for bad in ({"network": "dora"}, {"optimizer": "Prodigy"}, {"lr_scheduler": "rex"}, {"max_token_length": 300},
+        for bad in ({"network": "dora"}, {"optimizer": "SGD"}, {"lr_scheduler": "rex"}, {"max_token_length": 300},
                     {"network_args": {"dropout": 0.1}}, {"network": "lycoris", "network_args": {"algo": "glora"}},
                     {"network_args": {"conv_dim": 16, "use_tucker": "yes"}}, {"loss": "huber"}):
             with self.assertRaises(ValueError, msg=bad):

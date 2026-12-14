@@ -65,8 +65,14 @@ NETWORKS = {
     "lycoris": ("lycoris.kohya", {"algo": ("lokr", "locon", "loha"), "conv_dim": int, "conv_alpha": float, "factor": int,
                                   "use_tucker": bool, "full_matrix": bool, "decompose_both": bool}, 10000),
 }
-OPTIMIZERS = ("AdamW", "AdamW8bit")
-SCHEDULERS = ("cosine", "constant", "constant_with_warmup", "linear")
+OPTIMIZERS = ("AdamW", "AdamW8bit", "Prodigy", "Adafactor", "Lion")
+# What each optimizer gets in --optimizer_args (sd-scripts v0.13.1 library/optimizer.py; the packages are in its
+# requirements.txt). Prodigy finds its own step size: the learning rate is a multiplier, 1.0. Adafactor with
+# relative_step off keeps our learning rate and scheduler (on, sd-scripts swaps in its own schedule).
+OPTIMIZER_ARGS = {"Prodigy": ("decouple=True", "weight_decay=0.01", "use_bias_correction=True", "safeguard_warmup=True", "d_coef=1"),
+                  "Adafactor": ("scale_parameter=False", "relative_step=False", "warmup_init=False")}
+OPTIMIZER_LR = {"Prodigy": 1.0, "Lion": 3e-5}  # the usual learning rate when none is given (Lion: about a third of AdamW's)
+SCHEDULERS = ("cosine", "constant", "constant_with_warmup", "linear", "cosine_with_restarts")
 COMMANDS = ("sample", "save", "stop", "pause", "resume")
 ENDED = ("finished", "stopped", "failed", "interrupted", "aborted")  # status.json states after the process ends
 
@@ -258,15 +264,21 @@ def train_options(req, bundle=False):
     fixed settings: 225-token captions, 5% warm-up, a checkpoint every 10% of the steps and the post-hoc EMA."""
     d = DEFAULTS
     o = {"steps": _clamp(req.get("steps") or d["steps"], int, 1, 100000),
-         "batch_size": _clamp(req.get("batch_size") or d["batch_size"], int, 1, 16),
-         "learning_rate": _clamp(req.get("learning_rate") or d["learning_rate"], float, 1e-7, 1.0)}
+         "batch_size": _clamp(req.get("batch_size") or d["batch_size"], int, 1, 16)}
+    o["optimizer"] = _pick(req.get("optimizer"), OPTIMIZERS, "AdamW", "optimizer")
+    o["learning_rate"] = _clamp(req.get("learning_rate") or OPTIMIZER_LR.get(o["optimizer"], d["learning_rate"]), float, 1e-7, 10.0)
+    if o["optimizer"] == "Prodigy" and o["learning_rate"] < 0.1:
+        raise ValueError("Prodigy sets its own step size: give it learning rate 1.0 (0.5-2 makes it slower or faster), not "
+                         f"{o['learning_rate']}")
+    if o["optimizer"] != "Prodigy" and o["learning_rate"] > 0.01:
+        raise ValueError(f"A learning rate of {o['learning_rate']} would wreck the LoRA: the usual is 0.0001 (Prodigy alone takes 1.0)")
     o["network"] = _pick(req.get("network"), tuple(NETWORKS), "lora", "network")
     o["rank"] = _clamp(req.get("rank") or d["rank"], int, 1, NETWORKS[o["network"]][2])
     alpha = req.get("alpha", req.get("network_alpha"))
     o["alpha"] = max(1, o["rank"] // 2) if alpha in (None, "") else _clamp(alpha, float, 0.0001, 100000)
     o["network_args"] = network_args(o["network"], req.get("network_args"))
-    o["optimizer"] = _pick(req.get("optimizer"), OPTIMIZERS, "AdamW", "optimizer")
     o["lr_scheduler"] = _pick(req.get("lr_scheduler"), SCHEDULERS, "cosine", "lr_scheduler")
+    o["lr_restarts"] = _clamp(req.get("lr_restarts") or 3, int, 1, 20) if o["lr_scheduler"] == "cosine_with_restarts" else None
     warm = req.get("lr_warmup")
     if warm in (None, ""):
         o["lr_warmup"] = 0.05 if bundle else min(100, o["steps"] // 20)
@@ -281,7 +293,7 @@ def train_options(req, bundle=False):
     ema = req.get("ema", bundle)
     sigma = ema.get("sigma_rel", 0.2) if isinstance(ema, dict) else 0.2
     o["ema"] = _clamp(sigma, float, 0.01, 1.0) if ema and o["save_every"] else None
-    o["loss"] = _pick(req.get("loss"), ("min_snr", "debiased"), "min_snr", "loss")
+    o["loss"] = _pick(req.get("loss"), ("min_snr", "debiased", "none"), "min_snr", "loss")
     o["min_snr_gamma"] = _clamp(req.get("min_snr_gamma") or 5, float, 0.1, 20)
     o["validate_every"] = _clamp(req.get("validate_every") or o["save_every"] or 200, int, 1, o["steps"])
     o["sample_every"] = _clamp(req.get("sample_every") or 0, int, 0, o["steps"])
@@ -298,11 +310,21 @@ def train_options(req, bundle=False):
         raise ValueError("text_encoder is true or false")
     else:
         o["text_encoder_lr"] = None
+    if o["text_encoder_lr"] and o["optimizer"] == "Prodigy":
+        o["text_encoder_lr"] = o["learning_rate"]  # Prodigy only uses the first group's rate: give both the same
+    # Against overfitting and for contrast; off unless asked. Dropout and the norm cap are networks.lora features.
+    o["noise_offset"] = _clamp(req["noise_offset"], float, 0.0, 0.2) if req.get("noise_offset") else None
+    for key, hi in (("network_dropout", 0.5), ("scale_weight_norms", 10.0)):
+        o[key] = _clamp(req[key], float, 0.0, hi) if req.get(key) else None
+        if o[key] and o["network"] != "lora":
+            raise ValueError(f"{key} works with network lora only")
+    o["sample_first"] = req.get("sample_first") is True
     o["seed"] = _clamp(req.get("seed") or int(time.time()) % 2 ** 31, int, 0, 2 ** 31 - 1)
     return o
 
 
-def command(model_path, toml_path, out_dir, name, o, *, pred=None, sample_prompts=None, validation=False, comment=None):
+def command(model_path, toml_path, out_dir, name, o, *, pred=None, sample_prompts=None, validation=False, comment=None,
+            network_weights=None):
     """The training command: UNet only (or the text encoders too, at their own rate, when `text_encoder_lr` is
     set), cached latents, bf16, SDPA, min-SNR 5 (or debiased estimation, never both), with run control on, from
     the checked options `o` (train_options)."""
@@ -318,12 +340,22 @@ def command(model_path, toml_path, out_dir, name, o, *, pred=None, sample_prompt
            "--lr_scheduler", o["lr_scheduler"], "--lr_warmup_steps", repr(warm) if isinstance(warm, float) else str(warm),
            "--max_train_steps", str(o["steps"]), "--mixed_precision", "bf16", "--save_precision", "fp16", "--sdpa",
            "--cache_latents", "--no_half_vae", "--seed", str(o["seed"]), "--run_control"]
+    if OPTIMIZER_ARGS.get(o["optimizer"]):
+        cmd += ["--optimizer_args", *OPTIMIZER_ARGS[o["optimizer"]]]
+    if o.get("lr_restarts"):
+        cmd += ["--lr_scheduler_num_cycles", str(o["lr_restarts"])]
+    for key in ("noise_offset", "network_dropout", "scale_weight_norms"):
+        if o.get(key):
+            cmd += [f"--{key}", _num(o[key])]
+    if network_weights:
+        cmd += ["--network_weights", str(network_weights)]
     if o["network_args"]:
         cmd += ["--network_args", *(f"{k}={'true' if v is True else _num(v) if isinstance(v, (int, float)) else v}"
                                     for k, v in o["network_args"].items())]
     if o["gradient_checkpointing"]:
         cmd.append("--gradient_checkpointing")
-    cmd += ["--debiased_estimation_loss"] if o["loss"] == "debiased" else ["--min_snr_gamma", _num(o["min_snr_gamma"])]
+    if o["loss"] != "none":
+        cmd += ["--debiased_estimation_loss"] if o["loss"] == "debiased" else ["--min_snr_gamma", _num(o["min_snr_gamma"])]
     if o["max_token_length"]:
         cmd += ["--max_token_length", str(o["max_token_length"])]
     if o["save_every"]:
@@ -332,6 +364,8 @@ def command(model_path, toml_path, out_dir, name, o, *, pred=None, sample_prompt
         cmd += ["--sample_prompts", str(sample_prompts), "--sample_sampler", "euler_a"]
         if o["sample_every"]:
             cmd += ["--sample_every_n_steps", str(o["sample_every"])]
+        if o.get("sample_first"):
+            cmd.append("--sample_at_first")
     if validation:
         cmd += ["--validate_every_n_steps", str(o["validate_every"])]
     if comment:
@@ -363,13 +397,51 @@ def ema_command(out_dir, name, steps, save_every, sigma_rel=0.2):
 _GENERAL = {"enable_bucket": True, "bucket_no_upscale": True, "flip_aug": False}  # buckets = the pictures' own shape, never enlarged
 
 
-def dataset_toml(folder, resolution, batch_size):
+DATASET_OPTIONS = ("num_repeats", "shuffle_caption", "keep_tokens", "caption_dropout_rate", "caption_tag_dropout_rate", "flip_aug")
+
+
+def dataset_options(req):
+    """The caption and picture options a dashboard dataset run may set (top-level keys of the request, sd-scripts'
+    names). Unlike a bundle, a dataset may mirror its pictures (flip_aug): right for styles and symmetric things,
+    wrong for a character with a one-sided outfit, so it is off unless asked."""
+    out = _subset_options({k: req[k] for k in DATASET_OPTIONS if k in req and k != "flip_aug" and req[k] not in (None, "")}, "dataset")
+    out["num_repeats"] = max(1, out.get("num_repeats", 1))
+    if req.get("flip_aug") not in (None, False, True):
+        raise ValueError("flip_aug is true or false")
+    if req.get("flip_aug"):
+        out["flip_aug"] = True
+    return out
+
+
+def dataset_toml(folder, resolution, batch_size, options=None):
     """sd-scripts' dataset file for a dashboard dataset: one folder, pictures kept at their own shape (buckets),
-    never enlarged. (min/max_bucket_reso would be ignored with bucket_no_upscale, so they are not written.)"""
-    lines = _toml_table("[general]", {**_GENERAL, "caption_extension": ".txt"}) + [""]
+    never enlarged. (min/max_bucket_reso would be ignored with bucket_no_upscale, so they are not written.)
+    `options` come from dataset_options."""
+    options = dict(options or {})
+    general = {**_GENERAL, "caption_extension": ".txt", "flip_aug": bool(options.pop("flip_aug", False))}
+    lines = _toml_table("[general]", general) + [""]
     lines += _toml_table("[[datasets]]", {"resolution": int(resolution), "batch_size": int(batch_size)})
-    lines += [""] + _toml_table("[[datasets.subsets]]", {"image_dir": Path(folder).as_posix(), "num_repeats": 1}, "  ")
+    lines += [""] + _toml_table("[[datasets.subsets]]", {"image_dir": Path(folder).as_posix(), "num_repeats": 1, **options}, "  ")
     return "\n".join(lines) + "\n"
+
+
+def sample_prompt_file(lines, resolution=1024):
+    """sd-scripts' prompt file from one-line prompts. A line without its own --w/--h/--s/--l/--d gets the run's
+    picture size, 28 steps, CFG 6 and seed 1234, so samples from step to step are comparable."""
+    out = []
+    for line in lines if isinstance(lines, list) else str(lines or "").splitlines():
+        line = str(line).strip()
+        if not line or line.startswith("#"):
+            continue
+        if len(line) > 2000:
+            raise ValueError("A sample prompt is longer than 2000 characters")
+        have = set(re.findall(r"--([a-z]+) ", line + " "))
+        res = resolution if isinstance(resolution, int) else 1024
+        extra = [f"--{k} {v}" for k, v in (("w", res), ("h", res), ("s", 28), ("l", 6), ("d", 1234)) if k not in have]
+        out.append(" ".join([line, *extra]))
+    if len(out) > 20:
+        raise ValueError("At most 20 sample prompts")
+    return "\n".join(out) + "\n" if out else ""
 
 
 def _subset_options(raw, where, extra=(), general=False):
@@ -614,11 +686,17 @@ async def start(run, model_path, source, opts):
             prompts = out / ("sample_prompts" + Path(source["sample_prompts"]).suffix)
             shutil.copyfile(source["sample_prompts"], prompts)
     else:
-        toml.write_text(dataset_toml(source["folder"], source.get("resolution") or DEFAULTS["resolution"], opts["batch_size"]), encoding="utf-8")
+        res = int(source.get("resolution") or DEFAULTS["resolution"])
+        toml.write_text(dataset_toml(source["folder"], res, opts["batch_size"], source.get("options")), encoding="utf-8")
+        text = sample_prompt_file(source.get("sample_prompts") or "", res)
+        if text:
+            prompts = out / "sample_prompts.txt"
+            prompts.write_text(text, encoding="utf-8")
     # Lands in the LoRA as ss_training_comment: which run, data and checkpoint made it.
     comment = " ".join(f"{k}={run[k]}" for k in ("id", "bundle", "bundle_sha256", "manifest_sha256", "model_sha256") if run.get(k))
     cmd = command(model_path, toml, out, run["output"], opts, pred=run.get("prediction"), sample_prompts=prompts,
-                  validation=bool(source["kind"] == "bundle" and source["spec"].get("validation")), comment=f"comfortable {comment}")
+                  validation=bool(source["kind"] == "bundle" and source["spec"].get("validation")), comment=f"comfortable {comment}",
+                  network_weights=source.get("network_weights"))
     ema = ema_command(out, run["output"], opts["steps"], opts["save_every"], opts["ema"]) if opts.get("ema") else None
     (out / "run.sh").write_text(script(cmd, ema, out / f"{run['output']}.safetensors"), encoding="utf-8")
     log_file = open(log_path(run["id"]), "ab")
@@ -836,9 +914,83 @@ def _jsonl_tail(path, n):
     return out
 
 
+_SAMPLE = re.compile(r"_(e?)(\d{6})_(\d{2})_[^/]*\.(?:png|jpg|webp)$", re.I)
+
+
+def samples(run):
+    """The run's sample pictures, oldest step first: {path (in the run folder), step (or epoch), index}."""
+    if not run.get("run_dir"):
+        return []
+    out = []
+    for p in (run_dir(run) / "sample").glob("*"):
+        m = _SAMPLE.search(p.name)
+        if m and p.is_file():
+            out.append({"path": f"sample/{p.name}", "step": int(m.group(2)), "epoch": bool(m.group(1)), "index": int(m.group(3)),
+                        "time": int(p.stat().st_mtime)})
+    return sorted(out, key=lambda x: (x["time"], x["index"]))
+
+
+def loss_summary(run, points=200, limit=64 * 1024 * 1024):
+    """From --run_control's loss.jsonl (one line per picture per step): the loss per step averaged into at most
+    `points` points, and the pictures with the highest average loss (the ones the LoRA finds hardest: often a
+    bad crop, a wrong caption or a picture unlike the rest). Each picture's loss depends on the noise level it
+    drew, so a picture's average only means something after it has been seen a few times."""
+    if not run.get("run_dir"):
+        return None
+    path = control_dir(run) / "loss.jsonl"
+    try:
+        if path.stat().st_size > limit:
+            return None
+        rows = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return None
+    steps, pics = {}, {}
+    for r in rows:
+        try:
+            d = json.loads(r)
+            step, loss = int(d["step"]), float(d["loss"])
+        except (ValueError, KeyError, TypeError):
+            continue
+        if not math.isfinite(loss):
+            continue
+        a = steps.setdefault(step, [0.0, 0])
+        a[0] += loss
+        a[1] += 1
+        if d.get("image"):
+            b = pics.setdefault(Path(str(d["image"])).name, [0.0, 0])
+            b[0] += loss
+            b[1] += 1
+    if not steps:
+        return None
+    order = sorted(steps)
+    size = max(1, math.ceil(len(order) / points))
+    curve = []
+    for i in range(0, len(order), size):
+        chunk = order[i:i + size]
+        total, n = sum(steps[s][0] for s in chunk), sum(steps[s][1] for s in chunk)
+        curve.append([chunk[-1], round(total / n, 5)])
+    seen = [(name, t / n, n) for name, (t, n) in pics.items() if n >= 3]
+    hard = sorted(seen, key=lambda x: -x[1])[:8]
+    mean = sum(x[1] for x in seen) / len(seen) if seen else None
+    return {"curve": curve, "pictures": [{"image": name, "loss": round(v, 5), "seen": n} for name, v, n in hard],
+            "picture_average": round(mean, 5) if mean is not None else None}
+
+
+def publish_checkpoint(run, file):
+    """Copy one of the run's step checkpoints into models/loras as <name>-step<N>.safetensors, to try it in Serene
+    while the run goes on or after it ended. Returns the file name in models/loras."""
+    if file not in checkpoints(run):
+        raise FileNotFoundError(file)
+    src = run_dir(run) / file
+    if time.time() - src.stat().st_mtime < 3:
+        raise ValueError("That checkpoint is still being written: try again in a moment")
+    m = re.search(r"-step0*(\d+)\.safetensors$", file)
+    return _publish(src, f"{run['output']}-step{m.group(1) if m else 'x'}.safetensors", copy=True)
+
+
 def details(run, events=50):
-    """A run with what its folder says now: status.json, the last events, command results, its files and the
-    end of its log."""
+    """A run with what its folder says now: status.json, the last events, command results, its files, the
+    samples, the loss summary and the end of its log."""
     out = {**run, "log": _tail(run["id"], 4000).splitlines()[-40:]}
     if run.get("run_dir"):
         ctl = control_dir(run)
@@ -849,4 +1001,7 @@ def details(run, events=50):
         root = run_dir(run)
         out["files"] = [{"path": p.relative_to(root).as_posix(), "size": p.stat().st_size}
                         for p in sorted(root.rglob("*")) if p.is_file()] if root.is_dir() else []
+        out["checkpoints"] = checkpoints(run)
+        out["samples"] = samples(run)
+        out["loss"] = loss_summary(run)
     return out

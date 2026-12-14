@@ -11,6 +11,7 @@ change it), shared by every instance, with a local SQLite copy on each instance
 | `settings` | dashboard | setting: `{id: <key>, value}` (tokens, show_nsfw, concurrency, auto-stop, backup) |
 | `library` | dashboard | saved model file |
 | `bundles` | dashboard | named group of library items |
+| `lora_cards` | dashboard | LoRA: its thumbnail and default prompt |
 | `stars` | dashboard | starred gallery file `{id: <path>, at}` |
 | `benchmarks` | dashboard | GPU benchmark result |
 | `hosts` | dashboard | Vast machine's host-health verdict (the rent CLI skips poor hosts) |
@@ -54,6 +55,18 @@ Membership lives on `library.bundle_ids` (multikey index), so a model can be in 
 A bundle saved from a suggestion has the id `cat-<pack id>` (with the files of the packs it
 requires), one saved from a starter workflow `wf-<workflow id>` (every file it needs), so saving
 it again on another instance updates the same bundle.
+
+### lora_cards
+
+```
+{id,                  the LoRA file's name without folder and extension, lower case
+ file, title, prompt, negative, strength (null: Serene's usual 0.8), mature,
+ picture,             400x500 WebP as base64 ('' without one); /api/lora-cards/picture serves it
+ picture_at, updated_at}
+```
+
+Keyed by name, so a card belongs to a LoRA on every instance it is put on, also one that was trained or
+uploaded and has no library item. `x-ema` uses the card of `x` until it has its own.
 
 ### catalog_packs / catalog_workflows / catalog_categories
 
