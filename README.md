@@ -48,7 +48,8 @@ https://raw.githubusercontent.com/kanokpan-m/comfortable-vastai/refs/heads/main/
   swaps and every other setting; progress and results on the same screen.
 - **Serene.** The easy-to-use side of Comfortable (Comfortable works inside ComfyUI; Serene is the convenient version of it): one screen for every image model, with no workflow to pick: choose any installed
   model (SDXL / Illustrious / Pony, Anima, Z-Image, Krea 2, MOSS-Image, Qwen-Image 2.1), any VAE,
-  as many LoRAs as you like, and switch tools on: start picture, inpainting with a mask you paint
+  as many LoRAs as you like, and switch tools on: start picture (choose a file, paste one with Ctrl+V, or
+  have another app hand one over, see `dashboard/ui/src/lib/handover.js`), inpainting with a mask you paint
   on the picture, ControlNets (with edge, line-art and pose extraction), reference pictures (style
   or character), and Edit by instruction with Qwen-Image 2.1 (up to 10 reference pictures) or
   MOSS-Image. The graph is built for you with the same node ids every run, so ComfyUI reloads and
