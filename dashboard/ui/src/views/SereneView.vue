@@ -27,6 +27,7 @@ import LoraCardDialog from '../components/LoraCardDialog.vue'
 import { cardOf, cardPicture, isIn, putIn, shared, takeOut } from '../lib/loraCards'
 import { effectivePrompt, parseTagList, promptText, splitTags, tagKey } from '../lib/prompt'
 import { openRetouch } from '../lib/retouch'
+import { HANDOVER, pastedPicture, readHandover } from '../lib/handover'
 import { fillIn, firstTry, heldInstalls, installRow, installSize, notShown, stillMissing } from '../lib/missing'
 import { openTabs, addTab, duplicateTab, closeTab, restoreTab, renameTab, moveTab, tabLabel, isEmptyForm } from '../lib/tabs'
 
@@ -331,13 +332,48 @@ function sizeFrom(url) {
   img.src = url
 }
 async function setImage(file) {
-  if (!file) return
+  if (!file) return ''
   const name = await send(file, 'image')
-  if (!name) return
+  if (!name) return ''
   f.image = name
   f.mask = ''
   sizeFrom(previews[name]) // the picture decides the shape: same proportions at the model's size
+  return name
 }
+// ---- pictures from outside: a paste, or the window that opened Serene (lib/handover.js) ----------------------------
+/** A picture from outside becomes the start picture of the tab in view (the picture to edit, with Edit on). The rest of
+ *  the tab stays, so a prompt and its LoRAs can wait for the picture. Returns why not, or '' when it was taken. */
+async function takePicture(file, { denoise } = {}) {
+  const no = (why) => { app.toast('Picture not taken', 'error', why); return why }
+  if (!fam.value) return no('Choose a model first.')
+  if (!canImage.value) return no(`${fam.value.label || 'This model'} can't start from a picture.`)
+  if (!fam.value.img2img && !f.edit) f.edit = true // an edit model: the picture is what it edits
+  const fresh = !f.image
+  if (!(await setImage(file))) return 'The upload failed.'
+  if (denoise && fresh && !f.edit) f.denoise = denoise // a tab that already redraws from a picture keeps its own strength
+  open.tools = true
+  if (f.edit) app.toast('Picture to edit is in', 'success')
+  else app.toast('Start picture is in', 'success', `Change is at ${Math.round(f.denoise * 100)}%: how much of it is redrawn.`)
+  return ''
+}
+function onPaste(e) {
+  if (painter.value || document.querySelector('[role="dialog"][data-state="open"]')) return // a dialog in front has the paste
+  const file = pastedPicture(e)
+  if (!file) return
+  e.preventDefault()
+  takePicture(file)
+}
+function onHandover(e) {
+  if (!window.opener || e.source !== window.opener) return // only the window that opened this one
+  const m = readHandover(e.data)
+  if (!m) return
+  const answer = (what, why) => e.source.postMessage({ [HANDOVER]: what, why }, '*') // says nothing about this page
+  if (m.hello) { if (opts.value) answer('ready') } // not before the models are known: the opener asks again
+  else if (m.refused) answer('refused', m.refused)
+  else takePicture(m.file, { denoise: m.denoise }).then((why) => answer(why ? 'refused' : 'taken', why || undefined))
+}
+onMounted(() => { window.addEventListener('paste', onPaste); window.addEventListener('message', onHandover) })
+onUnmounted(() => { window.removeEventListener('paste', onPaste); window.removeEventListener('message', onHandover) })
 function clearImage() {
   f.image = f.mask = ''
   f.edit = false
@@ -1199,7 +1235,7 @@ async function setHighvram(on) {
             <p class="mb-1.5 text-xs font-medium text-fg2">Picture to edit</p>
             <label class="relative flex min-h-28 cursor-pointer items-center justify-center overflow-hidden rounded-xl border border-dashed border-subtle bg-card hover:border-border">
               <img v-if="f.image" :src="src(f.image)" alt="" class="max-h-56 w-full object-contain" />
-              <span v-else class="flex flex-col items-center gap-1 py-6 text-xs text-fg2"><ImagePlus class="size-6" /> Choose the picture to edit</span>
+              <span v-else class="flex flex-col items-center gap-1 py-6 text-xs text-fg2"><ImagePlus class="size-6" /> Choose the picture to edit, or paste it (Ctrl+V)</span>
               <span v-if="busy === 'image'" class="absolute inset-0 flex items-center justify-center bg-overlay"><LoaderCircle class="size-6 animate-spin" /></span>
               <input type="file" class="sr-only" accept="image/*" @change="setImage($event.target.files[0])" />
             </label>
@@ -1377,6 +1413,7 @@ async function setHighvram(on) {
             <div v-if="open.tools" class="space-y-5 border-t border-stroke px-3 py-3">
               <div v-if="!f.edit">
                 <p class="mb-1 flex items-center gap-1.5 text-xs font-medium text-fg2"><ImagePlus class="size-3.5" /> Start picture and inpainting</p>
+                <p v-if="fam?.img2img && !f.image" class="mb-1.5 text-xs text-muted">Choose a picture, or paste one anywhere on this page (Ctrl+V).</p>
                 <p v-if="!fam?.img2img" class="text-xs text-muted">{{ fam?.label || 'This model' }} changes pictures by instruction: switch to Edit.</p>
                 <div v-else class="flex gap-3">
                   <label class="relative flex size-24 shrink-0 cursor-pointer items-center justify-center overflow-hidden rounded-lg border border-dashed border-subtle bg-panel hover:border-border">
