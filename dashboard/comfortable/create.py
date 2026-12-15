@@ -71,6 +71,11 @@ async def object_info():
     return info
 
 
+def forget_nodes():
+    """ComfyUI restarted: its node list is asked for again, not taken from the last minute's answer."""
+    _cache.pop("object_info", None)
+
+
 # ---- the form ------------------------------------------------------------------------------------------
 def _spec(info, cls, name):
     inputs = (info.get(cls) or {}).get("input") or {}

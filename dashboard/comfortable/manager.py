@@ -43,6 +43,11 @@ def forget():
         _cache.pop(key, None)
 
 
+def forget_installed():
+    """Drop only the list of packs on disk (v2): it changes while the Manager's queue installs."""
+    _cache.pop("installed", None)
+
+
 def _get(path, timeout=60):
     r = requests.get(config.COMFY_URL + path, timeout=timeout)
     r.raise_for_status()
@@ -223,9 +228,37 @@ def install(pack_ids):
         results[pid] = "queued" if r.ok else f"refused ({r.status_code}): {r.text[:160]}"
         queued = queued or r.ok
     if queued:
-        requests.post(config.COMFY_URL + ("/v2/manager/queue/start" if kind == "v2" else "/manager/queue/start"), timeout=30)
+        problem = start_queue(kind)
+        if problem:  # queued and never installed: say so, not "queued"
+            results = {pid: f"queued, but {problem}" if v == "queued" else v for pid, v in results.items()}
     forget()
     return results
+
+
+def start_queue(kind=None):
+    """Start the Manager's install queue; returns what went wrong, or "". The Manager answers 400 to a POST that
+    isn't JSON (its guard against forms posted from other sites), so an empty JSON body is sent; a Manager
+    that takes a GET here gets one."""
+    kind = kind or flavor()
+    url = config.COMFY_URL + ("/v2/manager/queue/start" if kind == "v2" else "/manager/queue/start")
+    try:
+        r = requests.post(url, json={}, timeout=30)
+        if r.status_code == 405:
+            r = requests.get(url, timeout=30)
+    except requests.RequestException as exc:
+        return f"ComfyUI-Manager's queue didn't start: {exc}"
+    if r.ok:  # (201: it was running already)
+        return ""
+    log.warning("ComfyUI-Manager refused to start its queue (%s): %s", r.status_code, r.text[:160])
+    return f"ComfyUI-Manager's queue didn't start ({r.status_code}): {r.text[:160]}"
+
+
+def queue_stalled(status):
+    """Tasks wait in the queue and nothing works on them: it was never started (see start_queue)."""
+    if not isinstance(status, dict) or status.get("error"):
+        return False
+    total, done = status.get("total_count") or 0, status.get("done_count") or 0
+    return total > done and status.get("is_processing") is False and not status.get("in_progress_count")
 
 
 def queue_status():

@@ -249,4 +249,7 @@ async def restart_comfy():
     if not shutil.which("supervisorctl"):
         raise RuntimeError("supervisorctl is not available on this machine")
     out = await _run("supervisorctl", "restart", "comfyui", timeout=60)
+    from . import create, manager  # what they remember of ComfyUI's nodes and node packs is read anew once it is back
+    create.forget_nodes()
+    manager.forget()
     return out.strip()

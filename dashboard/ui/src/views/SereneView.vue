@@ -24,6 +24,8 @@ import ModelPicker from '../components/ModelPicker.vue'
 import SereneViewer from '../components/SereneViewer.vue'
 import PromptBox from '../components/PromptBox.vue'
 import LoraCardDialog from '../components/LoraCardDialog.vue'
+import SereneInstall from '../components/SereneInstall.vue'
+import { loadTools, toolState } from '../lib/sereneTools'
 import { cardOf, cardPicture, isIn, putIn, shared, takeOut } from '../lib/loraCards'
 import { effectivePrompt, parseTagList, promptText, splitTags, tagKey } from '../lib/prompt'
 import { openRetouch } from '../lib/retouch'
@@ -48,7 +50,13 @@ async function load() {
   }
 }
 onMounted(load)
-watch(() => app.models, () => { if (opts.value) api.get('serene').then((o) => (opts.value = o)).catch(() => {}) })
+const readOptions = () => { if (opts.value) api.get('serene').then((o) => (opts.value = o)).catch(() => {}) }
+watch(() => app.models, () => { readOptions(); loadTools() })
+// Install here (components/SereneInstall.vue): what each tool needs is installed where the tool is.
+onMounted(loadTools)
+watch(() => toolState.ready, readOptions) // something installed from here is ready (or ComfyUI is back with new nodes)
+watch(() => app.comfy?.connected, (on, was) => { if (on && was === false) { readOptions(); loadTools() } })
+const toolLeft = (key) => (toolState.tools?.tools?.[key]?.options || []).filter((o) => !o.installed || o.restart)
 
 // ---- the form, remembered between visits: one per tab (lib/tabs.js), `f` being the tab in view ---------------------
 const KEY = 'comfortable-serene' // the one form saved before there were tabs: it becomes the first tab
@@ -1226,8 +1234,9 @@ async function setHighvram(on) {
             </label>
             <p v-if="fam?.missing.length" class="mt-2 flex items-start gap-2 rounded-lg bg-[color-mix(in_srgb,var(--warning)_14%,transparent)] px-3 py-2 text-xs text-warn">
               <CircleAlert class="mt-0.5 size-4 shrink-0" />
-              <span>{{ fam.label }} also needs {{ fam.missing.join(' and ') }}. <a class="underline" href="#/suggested">Install its core pack in Suggested</a></span>
+              <span>{{ fam.label }} also needs {{ fam.missing.join(' and ') }}.</span>
             </p>
+            <SereneInstall v-if="fam?.missing.length" :tool="`core:${fam.id}`" class="mt-1.5" />
           </section>
 
           <!-- The picture being edited ------------------------------------------------------------------------- -->
@@ -1304,9 +1313,13 @@ async function setHighvram(on) {
                       :class="f.aspect === a && !sizeFromImage && !f.customSize ? 'border-primary bg-primary-soft text-primary-hover' : 'border-subtle bg-card text-fg2 hover:text-fg disabled:opacity-40'" @click="setAspect(a)">{{ a }}</button>
             </div>
           </section>
-          <section v-if="fam?.fast || fam?.draft" class="space-y-2 rounded-xl border border-subtle bg-card px-3 py-2.5">
+          <section v-if="fam?.fast || fam?.draft || (fam && toolLeft(`fast:${fam.id}`).length)" class="space-y-2 rounded-xl border border-subtle bg-card px-3 py-2.5">
             <Toggle v-if="fam?.fast" v-model="f.fast" label="Fast" hint="The speed LoRA: 8 steps instead of 25. Slightly less detail." />
             <Toggle v-if="fam?.draft" v-model="f.draft" label="Draft" hint="Decoded with the tiny VAE and not saved: Keep the ones you like." />
+            <div v-if="fam && !fam.fast && toolLeft(`fast:${fam.id}`).length">
+              <p class="mb-1 flex items-center gap-1.5 text-xs font-medium text-fg2"><Zap class="size-3.5" /> Fast: fewer steps for each picture</p>
+              <SereneInstall :tool="`fast:${fam.id}`" />
+            </div>
           </section>
 
           <!-- Face detailer ------------------------------------------------------------------------------------ -->
@@ -1317,11 +1330,11 @@ async function setHighvram(on) {
             </div>
             <template v-if="f.detailOn">
               <p v-if="!canDetail" class="mt-1 text-xs text-muted">{{ fam.label }} runs its own fixed steps: the face detailer can't redraw with it.</p>
-              <p v-else-if="!detailReady" class="mt-1.5 flex items-start gap-2 rounded-lg bg-[color-mix(in_srgb,var(--warning)_14%,transparent)] px-3 py-2 text-xs text-warn">
-                <CircleAlert class="mt-0.5 size-4 shrink-0" />
-                <span>Needs the Face &amp; hand detailer kit (Impact Pack, its Subpack and the detector models).
-                  <a class="underline" :href="`#/suggested?pack=${detail?.pack || 'face-detailer-kit'}`">Install it from Suggested</a>, then restart ComfyUI.</span>
-              </p>
+              <div v-else-if="!detailReady" class="mt-1.5 space-y-1.5">
+                <p class="text-xs text-fg2">Needs the detector models and two node packs. Install them here; the switch works when they are in.</p>
+                <SereneInstall tool="detail" />
+                <p v-if="!toolLeft('detail').length && toolState.tools" class="text-xs text-warn">Its files are installed, but ComfyUI doesn't list the detailer. <a class="underline" :href="`#/suggested?pack=${detail?.pack || 'face-detailer-kit'}`">See the kit in Suggested</a></p>
+              </div>
               <div v-else class="mt-1.5 space-y-1.5">
                 <div v-for="(d, i) in f.detailers" :key="i" class="space-y-1.5 rounded-lg bg-panel p-2" :class="d.on === false && 'opacity-60'">
                   <div class="flex items-center gap-1">
@@ -1475,7 +1488,18 @@ async function setHighvram(on) {
                     <LoaderCircle v-if="busy === 'control'" class="size-4 animate-spin" /><Plus v-else class="size-4" /> Add a control picture
                     <input type="file" class="sr-only" accept="image/*" @change="addControl($event.target.files[0]); $event.target.value = ''" />
                   </label>
-                  <p v-if="!controlModels.length" class="mt-1 text-xs text-warn">No ControlNet for this model is installed. <a class="underline" href="#/suggested">Find one in Suggested</a></p>
+                  <div v-if="!controlModels.length" class="mt-2 space-y-1.5">
+                    <p class="text-xs text-warn">No ControlNet for this model is installed. Pick one to install:</p>
+                    <SereneInstall :tool="`control:${fam.id}`" />
+                  </div>
+                  <details v-else-if="toolLeft(`control:${fam.id}`).length" class="mt-2 text-xs">
+                    <summary class="cursor-pointer text-fg2 hover:text-fg">More ControlNets to install ({{ toolLeft(`control:${fam.id}`).length }})</summary>
+                    <SereneInstall :tool="`control:${fam.id}`" class="mt-1.5" />
+                  </details>
+                  <div v-if="!opts.preprocessors.includes('pose') && toolLeft('pose').length" class="mt-2 space-y-1.5">
+                    <p class="text-xs text-fg2">To take only the pose from a photo (a stick figure, nothing else), install the pose reader:</p>
+                    <SereneInstall tool="pose" />
+                  </div>
                 </template>
               </div>
 
@@ -1484,8 +1508,9 @@ async function setHighvram(on) {
                 <p v-if="!fam?.reference" class="text-xs text-muted">Not available for {{ fam?.label || 'this model' }}. Qwen-Image 2.1 takes up to 10, Krea 2 a style, SDXL models use IP-Adapter.</p>
                 <template v-else>
                   <p v-if="!fam.reference_ready" class="mb-2 text-xs text-warn">
-                    {{ fam.reference === 'ipadapter' ? 'Needs the IP-Adapter Plus node pack and its models' : 'Needs its reference LoRA' }}. <a class="underline" href="#/suggested">Install it from Suggested</a>
+                    {{ fam.reference === 'ipadapter' ? 'Needs the IP-Adapter Plus node pack and its models' : 'Needs its reference LoRA' }}. Install it here:
                   </p>
+                  <SereneInstall v-if="!fam.reference_ready" :tool="`reference:${fam.id}`" class="mb-2" />
                   <div class="flex flex-wrap gap-2">
                     <div v-for="(r, i) in f.references" :key="r" class="relative size-16 overflow-hidden rounded-lg bg-panel">
                       <img :src="src(r)" alt="" class="size-full object-cover" />
@@ -1637,6 +1662,10 @@ async function setHighvram(on) {
                     <option v-for="u in opts.upscalers" :key="u" :value="u">{{ short(u) }}</option>
                   </select>
                 </label>
+                <div v-if="!opts.upscalers.length && toolLeft('upscale').length" class="space-y-1.5">
+                  <p class="text-xs text-fg2">An upscale model keeps edges sharper than a plain resize. Pick one to install:</p>
+                  <SereneInstall tool="upscale" />
+                </div>
                 <label class="flex items-center gap-2 text-xs text-fg2">Redraw
                   <input v-model.number="f.upscaleDenoise" type="range" min="0.1" max="0.7" step="0.05" class="min-w-0 flex-1 accent-[var(--primary)]" />
                   <span class="w-9 text-right tabular">{{ Math.round(f.upscaleDenoise * 100) }}%</span>
