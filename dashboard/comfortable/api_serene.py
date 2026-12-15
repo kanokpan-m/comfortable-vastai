@@ -5,8 +5,8 @@ import time
 
 from aiohttp import web
 
-from . import autotag, bundles, catalog, config, create, gallery, lora_cards, picture_models, picture_settings, prompt_tags, retouch, serene, speedup, system, trainer, turbo
-from .api import _body, file_response, ok
+from . import autotag, bundles, catalog, config, create, gallery, lora_cards, picture_models, picture_settings, prompt_tags, retouch, serene, serene_tools, speedup, system, trainer, turbo
+from .api import _body, _dl, file_response, ok
 from .events import bus
 
 routes = web.RouteTableDef()
@@ -23,6 +23,19 @@ async def _info():
 async def serene_options(request):
     library = request.app["store"].all("library") if "store" in request.app else []
     return ok(serene.options(await _info(), library))
+
+
+@routes.get("/api/serene/tools")
+async def serene_tools_list(request):
+    """What each tool needs and has (serene_tools.py): {tools: {key: {options}}, nodes_busy, manager, disk_free}."""
+    return ok(await asyncio.to_thread(serene_tools.overview, request.app["store"], _dl(request), await _info()))
+
+
+@routes.post("/api/serene/tools/install")
+async def serene_tools_install(request):
+    """{tool: a key of /api/serene/tools, option: one of its options' id}: its missing files and node packs."""
+    b = await _body(request)
+    return ok(await asyncio.to_thread(serene_tools.install, request.app["store"], _dl(request), b.get("tool"), b.get("option")))
 
 
 @routes.post("/api/serene/run")
