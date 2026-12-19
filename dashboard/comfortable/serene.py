@@ -216,7 +216,7 @@ def options(info=None, library=()):
         "samplers": _combo(sampler.get("sampler_name")), "schedulers": _combo(sampler.get("scheduler")),
         "preprocessors": [p for p in PREPROCESSORS if p != "pose" or _find(have.get("checkpoints", ()), POSE_MODEL)],
         "edit_model": next((m for fid in EDIT_ORDER for m in found if m["family"] == fid), None),
-        "comfy": bool(info),
+        "comfy": bool(info), "pixel_cleanup": True,
         # nodes: the detailer's nodes this ComfyUI lacks (None: ComfyUI not answering, so not known)
         "detail": {"nodes": [n for n in DETAIL_NODES if n not in info] if info else None, "detectors": detectors,
                    "default": next((d for d in detectors if "face" in d.lower()), detectors[0] if detectors else DETECTOR), "pack": DETAIL_PACK},
@@ -270,15 +270,31 @@ def _size(req, fam):
     return w // 16 * 16, h // 16 * 16
 
 
-def _picture(g, nid, name, w, h, upscaler=None):
+def _picture(g, nid, name, w, h, upscaler=None, pixel=False):
     """An uploaded picture, cut and scaled to the size being generated. With `upscaler` (a file in
     models/upscale_models) it is enlarged by that model first, which keeps edges and texture that a plain
     resize would blur: the upscale-and-redraw pass (Upscale on a result) starts from it."""
     img = g.add(f"{nid}-file", "LoadImage", image=name)
+    if pixel:
+        return g.add(nid, "ImageScale", image=img, upscale_method="nearest-exact", width=w, height=h, crop="disabled")
     if upscaler:
         g.add(f"{nid}-upscaler", "UpscaleModelLoader", model_name=upscaler)
         img = g.add(f"{nid}-upscaled", "ImageUpscaleWithModel", upscale_model=[f"{nid}-upscaler", 0], image=img)
     return g.add(nid, "ImageScale", image=img, upscale_method="lanczos", width=w, height=h, crop="center")
+
+
+def _pixel_cleanup(g, src, redraw, w, h):
+    """Detect contours before enlargement. Keep the original pixels on those lines and let the
+    low-strength redraw add detail inside them. Both the picture and its mask use the same grid."""
+    edges = g.add("pixel-edges", "Canny", image=["image-file", 0], low_threshold=0.2, high_threshold=0.5)
+    edges = g.add("pixel-grid", "ImageScale", image=edges, upscale_method="nearest-exact", width=w, height=h, crop="disabled")
+    mask = g.add("pixel-lines", "ImageToMask", image=edges, channel="red")
+    # Canny sees both sides of a thick stroke. Close the gap between them, then shrink back
+    # to a two-pixel margin so a single edge doesn't hide the shading around it.
+    mask = g.add("pixel-strokes", "GrowMask", mask=mask, expand=7, tapered_corners=True)
+    mask = g.add("pixel-border", "GrowMask", mask=mask, expand=-5, tapered_corners=True)
+    detail = g.add("pixel-detail", "ImageBlend", image1=src, image2=redraw, blend_factor=0.6, blend_mode="normal")
+    return g.add("pixel-finish", "ImageCompositeMasked", destination=detail, source=src, mask=mask, x=0, y=0, resize_source=False)
 
 
 def _detailers(req, fam, edit):
@@ -353,6 +369,9 @@ def build(req, have=None):
     controls = [c for c in req.get("controls") or [] if c and c.get("image")]
     loras = [l for l in req.get("loras") or [] if l and str(l.get("name") or "").strip()]
     edit = bool(req.get("edit"))
+    pixel = bool(req.get("upscaled") and req.get("pixel_cleanup"))
+    if pixel and (not image or mask or edit or count != 1 or req.get("draft")):
+        raise ValueError("Pixel art cleanup needs one full-quality start picture without a mask or edit.")
     if len(loras) > MAX_LORAS:
         raise ValueError(f"{len(loras)} LoRAs is more than a model can take in")
     if edit and not fam.get("edit"):
@@ -408,13 +427,13 @@ def build(req, have=None):
             model, clip = [f"lora{i}", 0], [f"lora{i}", 1]
         else:
             model = g.add(f"lora{i}", "LoraLoaderModelOnly", model=model, lora_name=lora, strength_model=sm)
-    detailers = _detailers(req, fam, edit)
+    detailers = [] if pixel else _detailers(req, fam, edit)
 
     # -- pictures brought in ------------------------------------------------------------------------------
-    upscaler = str(req.get("upscaler") or "").strip() or None
+    upscaler = None if pixel else str(req.get("upscaler") or "").strip() or None
     if upscaler and not _find(have.get("upscale_models", ()), upscaler):
         raise ValueError(f"The upscale model {upscaler} isn't installed")
-    src = _picture(g, "image", str(image), w, h, upscaler and _find(have.get("upscale_models", ()), upscaler)) if image else None
+    src = _picture(g, "image", str(image), w, h, upscaler and _find(have.get("upscale_models", ()), upscaler), pixel=pixel) if image else None
     mask_out = None
     if mask:
         _picture(g, "mask-image", str(mask), w, h)
@@ -506,7 +525,7 @@ def build(req, have=None):
     denoise = 1.0
     if latent is None and src and not edit and not inpaint_patch:
         latent = g.add("encode", "VAEEncode", pixels=src, vae=vae)
-        denoise = _num(req.get("denoise"), 0.85 if mask_out else 0.6, 0.01, 1.0)
+        denoise = _num(req.get("denoise"), 0.18, 0.01, 0.28) if pixel else _num(req.get("denoise"), 0.85 if mask_out else 0.6, 0.01, 1.0)
         if mask_out:
             latent = g.add("masked", "SetLatentNoiseMask", samples=latent, mask=mask_out)
             model = g.add("soft-mask", "DifferentialDiffusion", model=model)  # the mask's soft edge blends in
@@ -549,6 +568,8 @@ def build(req, have=None):
             img = g.add(f"detail{i}", "FaceDetailer", image=img, model=detail_model, clip=detail_clip, vae=full_vae, positive=dpos,
                         negative=detail_cond[1], bbox_detector=det, seed=seed, steps=d["steps"] or steps, cfg=cfg, sampler_name=sampler,
                         scheduler=scheduler, denoise=d["denoise"], **DETAIL_SETTINGS, **extra)
+    if pixel:
+        img = _pixel_cleanup(g, src, img, w, h)
     if mask_out and src:  # everything outside the mask stays exactly as it was
         onto = src
         if count > 1:  # the node gives back as many pictures as it is given to paste onto: one for each of the batch

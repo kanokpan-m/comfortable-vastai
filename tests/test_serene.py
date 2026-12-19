@@ -137,6 +137,35 @@ class BuildTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             serene.build({**SDXL, "image": "x.png", "upscaler": "missing.pth"}, have)
 
+    def test_pixel_cleanup_keeps_source_edges_and_only_blends_inside(self):
+        req = {**SDXL, "image": "start.png", "upscaled": True, "pixel_cleanup": True, "width": 2016, "height": 2304,
+               "upscaler": "skip-me.pth", "detailers": [{"denoise": 0.45}], "seed": 0, "loras": [{"name": "a.safetensors"}]}
+        g, used = serene.build(req, HAVE)
+        self.assertEqual(reachable(g), set(g))
+        self.assertNotIn("image-upscaler", g)
+        self.assertEqual(used["detailers"], 0)
+        self.assertEqual(g["sample"]["inputs"]["denoise"], 0.18)
+        self.assertEqual(g["sample"]["inputs"]["seed"], 0)
+        self.assertIn("lora1", g)
+        for node in ("image", "pixel-grid"):
+            vals = g[node]["inputs"]
+            self.assertEqual((vals["width"], vals["height"], vals["upscale_method"], vals["crop"]), (2016, 2304, "nearest-exact", "disabled"))
+        self.assertEqual(g["pixel-edges"]["inputs"]["image"], ["image-file", 0])
+        self.assertEqual(g["pixel-grid"]["inputs"]["image"], ["pixel-edges", 0])
+        self.assertEqual(g["pixel-strokes"]["inputs"]["mask"], ["pixel-lines", 0])
+        self.assertEqual(g["pixel-border"]["inputs"]["mask"], ["pixel-strokes", 0])
+        self.assertEqual(g["pixel-strokes"]["inputs"]["expand"], 7)
+        self.assertEqual(g["pixel-border"]["inputs"]["expand"], -5)
+        self.assertEqual(g["pixel-detail"]["inputs"]["image2"], ["decode", 0])
+        self.assertEqual(g["pixel-finish"]["inputs"]["destination"], ["pixel-detail", 0])
+        self.assertEqual(g["pixel-finish"]["inputs"]["source"], ["image", 0])
+        self.assertEqual(g["pixel-finish"]["inputs"]["mask"], ["pixel-border", 0])
+        self.assertEqual(g["save"]["inputs"]["images"], ["pixel-finish", 0])
+        self.assertEqual(serene.build({**req, "denoise": 0.7}, HAVE)[1]["denoise"], 0.28)
+        for change in ({"image": None}, {"mask": "m.png"}, {"count": 2}, {"edit": True}):
+            with self.assertRaisesRegex(ValueError, "Pixel art cleanup"):
+                serene.build({**req, **change}, HAVE)
+
     def test_anima_inpaints_with_its_patch_when_installed(self):
         g, used = serene.build({"model": "anima-base-v1.0.safetensors", "image": "in.png", "mask": "m.png", "mask_grow": 0}, HAVE)
         self.assertEqual(g["inpaint-apply"]["inputs"]["mask"], ["mask", 0])

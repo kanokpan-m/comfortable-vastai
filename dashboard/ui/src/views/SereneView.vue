@@ -7,7 +7,8 @@ import {
   ScanFace, ImageUp, Tags, Dices, Undo2, Copy, Wand2,
 } from '@lucide/vue'
 import { api } from '../lib/api'
-import { go, route } from '../lib/route'
+import { go, route, takeGalleryUpscale } from '../lib/route'
+import { galleryUpscaleJob, upscaleRequest } from '../lib/upscale'
 import { ACTIVE, useApp } from '../stores/app'
 import { bytes } from '../lib/format'
 import { OPEN, useJobs, uploadPicture, viewUrl, inputUrl } from '../lib/jobs'
@@ -65,7 +66,7 @@ const blank = () => ({
   model: '', family: '', edit: false, prompt: '', negative: '', aspect: '3:4', width: 0, height: 0, customSize: false, count: 1, fast: false, draft: false,
   loras: [], vae: '', steps: null, cfg: null, sampler: '', scheduler: '', seed: 0, randomSeed: true,
   image: '', mask: '', denoise: 0.6, controls: [], references: [], referenceStrength: 0.8, replace: false,
-  ideas: 6, upscaler: '', upscaleDenoise: 0.35, tile: 'm', v: 2, groupsOff: [], negGroupsOff: [],
+  ideas: 6, upscaler: '', upscaleStyle: 'auto', upscaleDenoise: 0.35, pixelDenoise: 0.18, tile: 'm', v: 2, groupsOff: [], negGroupsOff: [],
   turbo: { minutes: 60, max: null, after: 'keep', highvram: true },
   // quality tags put before the prompt (the model's own set, or yours), and the usual negative when yours is empty
   quality: { on: true, style: 'auto', custom: '', negative: true },
@@ -657,12 +658,12 @@ async function upscale(t, scale) {
   const j = t.job
   if (!j.req || !tileFam(t)?.img2img) return app.toast('This result can\'t be upscaled here', 'error', 'Upscale redraws with the model that made it, which has to take a start picture.')
   try {
-    const image = await onServer(t.file)
-    const w = round16((j.width || 1024) * scale)
-    const h = round16((j.height || 1024) * scale)
-    await queue({ ...j.req, image, mask: undefined, edit: false, controls: undefined, width: w, height: h, count: 1, runs: 1, draft: false, quick: false,
-      denoise: Number(f.upscaleDenoise), upscaler: upscaler.value || undefined, upscaled: true, seed: j.seed }, 'upscale', j.tab)
-    app.toast(`Upscaling to ${w} × ${h}`, 'info')
+    const req = upscaleRequest(j, scale, f, upscaler.value)
+    if (req.pixel_cleanup && !opts.value?.pixel_cleanup) throw new Error('This instance needs a Comfortable dashboard update for pixel art cleanup.')
+    req.image = await onServer(t.file)
+    await queue(req, 'upscale', j.tab)
+    app.toast(`Upscaling to ${req.width} × ${req.height}`, 'info',
+      req.pixel_cleanup ? `Pixel art cleanup · ${Math.round(req.denoise * 100)}% redraw · original outlines protected` : '')
   } catch (e) { app.toast('Not started', 'error', e.message) }
 }
 async function use(t, as, ownTab = false) {
@@ -684,6 +685,18 @@ async function use(t, as, ownTab = false) {
 // The gallery's hand-overs. "Edit with Serene" (#/serene?edit=<a gallery path>) takes that picture like a result's
 // "Edit this"; "Open in Serene" (#/serene?open=<a gallery path>) loads the settings it was made with, to make it again.
 const galleryView = (path) => { const parts = String(path).split('/'); return { filename: parts.pop(), subfolder: parts.join('/'), type: 'output' } }
+const incomingUpscale = takeGalleryUpscale()
+if (incomingUpscale) {
+  const { path, scale } = incomingUpscale
+  const tab = tabs.active
+  watch(opts, async () => {
+    try {
+      const data = await readSettings(null, path)
+      const job = galleryUpscaleJob(data, models.value, tab)
+      await upscale({ file: { view: galleryView(path) }, job }, scale)
+    } catch (e) { app.toast('Upscale not started', 'error', e.message) }
+  }, { once: true })
+}
 let handedOver = ''
 watch([opts, () => route.value.query.edit, () => route.value.query.open], async ([o, edit, opened]) => {
   const path = edit || opened
@@ -1655,22 +1668,36 @@ async function setHighvram(on) {
               <p class="text-[11px] text-muted">Any number of pictures can be asked for at the bottom; more than this become several jobs of this many. {{ limits.batch }} suits most GPUs; raise it on a big one (up to {{ limits.max_batch }}).</p>
               <div class="space-y-2 border-t border-stroke pt-2.5">
                 <p class="text-xs font-medium text-fg2">Upscale</p>
-                <label class="flex items-center justify-between gap-3"><span class="text-fg2">Enlarge with</span>
+                <label class="flex items-center justify-between gap-3"><span class="text-fg2">Style</span>
+                  <select v-model="f.upscaleStyle" class="h-8 max-w-[65%] rounded-md border border-subtle bg-panel px-2 text-xs">
+                    <option value="auto">Auto from prompt or LoRA</option>
+                    <option value="pixel">Pixel art cleanup</option>
+                    <option value="standard">Standard</option>
+                  </select>
+                </label>
+                <template v-if="f.upscaleStyle !== 'standard'">
+                  <label class="flex items-center gap-2 text-xs text-fg2">Pixel art redraw
+                    <input v-model.number="f.pixelDenoise" type="range" min="0.1" max="0.28" step="0.01" class="min-w-0 flex-1 accent-[var(--primary)]" />
+                    <span class="w-9 text-right tabular">{{ Math.round(f.pixelDenoise * 100) }}%</span>
+                  </label>
+                  <p class="text-[11px] text-muted">Pixel art uses the original outlines and a light redraw inside them. Quick upscale prefers 2× to keep pixels even. Choose a size in the viewer.</p>
+                </template>
+                <label v-if="f.upscaleStyle !== 'pixel'" class="flex items-center justify-between gap-3"><span class="text-fg2">Standard resize</span>
                   <select v-model="f.upscaler" class="h-8 max-w-[60%] rounded-md border border-subtle bg-panel px-2 text-xs">
                     <option value="">{{ bestUpscaler ? `${short(bestUpscaler)} (best installed)` : 'A plain resize (no upscale model installed)' }}</option>
                     <option value="none">A plain resize</option>
                     <option v-for="u in opts.upscalers" :key="u" :value="u">{{ short(u) }}</option>
                   </select>
                 </label>
-                <div v-if="!opts.upscalers.length && toolLeft('upscale').length" class="space-y-1.5">
+                <div v-if="f.upscaleStyle !== 'pixel' && !opts.upscalers.length && toolLeft('upscale').length" class="space-y-1.5">
                   <p class="text-xs text-fg2">An upscale model keeps edges sharper than a plain resize. Pick one to install:</p>
                   <SereneInstall tool="upscale" />
                 </div>
-                <label class="flex items-center gap-2 text-xs text-fg2">Redraw
+                <label v-if="f.upscaleStyle !== 'pixel'" class="flex items-center gap-2 text-xs text-fg2">Standard redraw
                   <input v-model.number="f.upscaleDenoise" type="range" min="0.1" max="0.7" step="0.05" class="min-w-0 flex-1 accent-[var(--primary)]" />
                   <span class="w-9 text-right tabular">{{ Math.round(f.upscaleDenoise * 100) }}%</span>
                 </label>
-                <p class="text-[11px] text-muted">Upscale enlarges a result, then redraws it with the same model, LoRAs and seed: small details get many more pixels. Higher redraw adds more detail but changes more.</p>
+                <p v-if="f.upscaleStyle !== 'pixel'" class="text-[11px] text-muted">Standard upscale redraws the enlarged picture with the original model, LoRAs and seed. Higher values change more detail.</p>
               </div>
               <Toggle v-model="f.replace" label="Generate replaces what is waiting" hint="Off: each press queues more." />
               <div class="border-t border-stroke pt-2.5">
@@ -1777,7 +1804,7 @@ async function setHighvram(on) {
             </div>
             <div class="absolute inset-x-0 bottom-0 flex items-center gap-1 bg-gradient-to-t from-black/70 to-transparent p-1.5 pt-6 opacity-0 transition-opacity focus-within:opacity-100 group-hover:opacity-100 max-lg:opacity-100">
               <button v-if="t.job.draft" class="flex h-7 items-center gap-1 rounded-md bg-primary px-2 text-xs font-medium text-white hover:bg-primary-hover" @click="keep(t)"><Check class="size-3.5" /> Keep</button>
-              <button v-else-if="tileFam(t)?.img2img" class="flex h-7 items-center gap-1 rounded-md bg-black/60 px-2 text-xs font-medium text-white backdrop-blur hover:bg-black/80" @click="upscale(t, 1.5)"><Maximize2 class="size-3.5" /> Upscale</button>
+              <button v-else-if="tileFam(t)?.img2img" class="flex h-7 items-center gap-1 rounded-md bg-black/60 px-2 text-xs font-medium text-white backdrop-blur hover:bg-black/80" title="Quick upscale uses 2× for pixel art when it fits and 1.5× otherwise" @click="upscale(t)"><Maximize2 class="size-3.5" /> Upscale</button>
               <button v-if="!t.job.draft" class="flex size-7 items-center justify-center rounded-md bg-black/60 text-white backdrop-blur hover:bg-black/80" aria-label="Retouch in a new tab" title="Retouch: fix or redraw parts of it, in a new tab" @click="openRetouch({ view: t.file.view })"><Wand2 class="size-3.5" /></button>
               <span class="flex-1" />
               <span class="rounded-md bg-black/60 backdrop-blur [&_button]:text-white [&_button:hover]:bg-black/40"><Menu :items="tileMenu(t)" label="Result actions" /></span>

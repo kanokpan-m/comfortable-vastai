@@ -1,8 +1,8 @@
 <script setup>
 import { computed, onMounted, ref, watch } from 'vue'
-import { Search, Star, CheckSquare, Square, Download, Trash2, Images, Film, X, PlayCircle, CloudUpload } from '@lucide/vue'
+import { Search, Star, CheckSquare, Square, Download, Trash2, Images, Film, X, PlayCircle, CloudUpload, Maximize2 } from '@lucide/vue'
 import { api, downloadZip } from '../lib/api'
-import { go } from '../lib/route'
+import { go, upscaleInSerene } from '../lib/route'
 import { bytes } from '../lib/format'
 import { useApp } from '../stores/app'
 import Btn from '../components/ui/Btn.vue'
@@ -122,6 +122,10 @@ function onDeleted(path) {
         <button v-else class="absolute right-1.5 top-1.5 rounded-md bg-black/50 p-1 backdrop-blur transition-opacity"
                 :class="it.starred ? 'opacity-100' : 'opacity-0 group-hover:opacity-100 focus:opacity-100'" :aria-label="it.starred ? 'Unstar' : 'Star'" :aria-pressed="it.starred" @click="star(it)">
           <Star class="size-4" :class="it.starred ? 'fill-[var(--warning)] text-warn' : 'text-white'" />
+        </button>
+        <button v-if="!selecting && it.kind === 'image'" class="absolute bottom-2 left-2 flex h-7 items-center gap-1 rounded-md bg-black/60 px-2 text-xs font-medium text-white backdrop-blur transition-opacity hover:bg-black/80 [@media(hover:hover)]:opacity-0 group-hover:opacity-100 focus-visible:opacity-100"
+                :aria-label="`Upscale ${it.name} in Serene`" title="Upscale in Serene. Pixel art uses gentle 2× cleanup when it fits. Other images use 1.5×." @click="upscaleInSerene(it.path)">
+          <Maximize2 class="size-3.5" /> Upscale
         </button>
       </li>
     </ul>

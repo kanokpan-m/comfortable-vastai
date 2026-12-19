@@ -18,3 +18,15 @@ export function go(view, query = {}) {
   const q = new URLSearchParams(Object.entries(query).filter(([, v]) => v !== undefined && v !== '')).toString()
   location.hash = `/${view}${q ? `?${q}` : ''}`
 }
+
+// Only a Gallery click can start a GPU job. A link, reload or history navigation can't replay it.
+let pendingUpscale = null
+export function upscaleInSerene(path, scale) {
+  pendingUpscale = { path, scale }
+  go('serene')
+}
+export function takeGalleryUpscale() {
+  const request = pendingUpscale
+  pendingUpscale = null
+  return request
+}

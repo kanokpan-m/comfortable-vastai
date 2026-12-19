@@ -2,9 +2,9 @@
 import { computed, ref, watch } from 'vue'
 import { DialogRoot, DialogPortal, DialogOverlay, DialogContent, DialogTitle } from 'reka-ui'
 import { onKeyStroke } from '@vueuse/core'
-import { X, ChevronLeft, ChevronRight, Download, Star, Trash2, Copy, FileJson, Info, PencilLine, Feather, Wand2 } from '@lucide/vue'
+import { X, ChevronLeft, ChevronRight, Download, Star, Trash2, Copy, FileJson, Info, PencilLine, Feather, Wand2, Maximize2 } from '@lucide/vue'
 import { api } from '../lib/api'
-import { go } from '../lib/route'
+import { go, upscaleInSerene } from '../lib/route'
 import { bytes, ago } from '../lib/format'
 import { openRetouch } from '../lib/retouch'
 import { useApp } from '../stores/app'
@@ -78,6 +78,10 @@ async function del() {
                  @click="openRetouch({ path: it.path })"><Wand2 class="size-3.5" /> Retouch</Btn>
             <Btn v-if="it.kind === 'image'" size="sm" title="Open this picture in Serene as the picture to edit. It is copied on the instance: nothing to download."
                  @click="go('serene', { edit: it.path })"><PencilLine class="size-3.5" /> Edit with Serene</Btn>
+            <template v-if="it.kind === 'image'">
+              <Btn v-for="scale in [1.5, 2]" :key="scale" size="sm" :title="`Queue a ${scale}× upscale in Serene and keep the original`"
+                   @click="upscaleInSerene(it.path, scale)"><Maximize2 class="size-3.5" /> Upscale ×{{ scale }}</Btn>
+            </template>
             <Btn size="sm" as="a" :href="`${file}&download=1`"><Download class="size-3.5" /> Download</Btn>
             <Btn size="sm" :aria-pressed="it.starred" @click="emit('star', it)"><Star class="size-3.5" :class="it.starred && 'fill-[var(--warning)] text-warn'" /> {{ it.starred ? 'Starred' : 'Star' }}</Btn>
             <Btn size="sm" variant="ghost" @click="confirmOpen = true"><Trash2 class="size-3.5" /> Delete</Btn>
