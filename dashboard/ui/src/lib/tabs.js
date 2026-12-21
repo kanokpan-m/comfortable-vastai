@@ -87,6 +87,14 @@ export function moveTab(state, id, ontoId) {
   return true
 }
 
+// The strip uses equal-width tabs. Reorder when the dragged centre crosses
+// the midpoint between two slots. Scrolling while dragging adds to the travel.
+export function dragPosition(from, count, stride, travel) {
+  if (stride <= 0 || count < 2) return { to: from, offset: 0 }
+  const offset = Math.max(-from * stride, Math.min((count - 1 - from) * stride, travel))
+  return { to: Math.round(from + offset / stride), offset }
+}
+
 // ---- a name for a tab the user has not named ---------------------------------------------------------------------
 
 // What nearly every prompt starts with: says nothing about which setup this is.
@@ -97,7 +105,7 @@ const WHO = /^(char|who|subject|hero|name)/i // a group that names who is in the
 
 /** What to call a tab: its name; or the first tag of its character group (<character, <who ...); or the
  *  first tag of its prompt that isn't a quality or count tag; or its model; or "New tab". */
-export function tabLabel(tab, modelTitle = '') {
+export function tabLabel(tab, modelTitle = '', limit = 24) {
   if (tab?.name) return tab.name
   const lines = parseLines(tab?.form?.prompt || '')
   const first = (list) => {
@@ -109,7 +117,18 @@ export function tabLabel(tab, modelTitle = '') {
   }
   const found = first(lines.filter((l) => l.group && WHO.test(l.group))) || first(lines)
   const label = found || String(modelTitle || '').trim() || 'New tab'
-  return label.length > 24 ? `${label.slice(0, 23).trimEnd()}…` : label
+  return label.length > limit ? `${label.slice(0, limit - 1).trimEnd()}…` : label
+}
+
+/** The labels of the tabs in a row, told apart: unnamed tabs on the same thing get a number ("knight",
+ *  "knight 2"). `tabs` is [{label, named}]; a name the user typed stays as typed. */
+export function tellApart(tabs) {
+  const times = new Map()
+  return tabs.map(({ label, named }) => {
+    const n = (times.get(label) || 0) + 1
+    times.set(label, n)
+    return n > 1 && !named ? `${label} ${n}` : label
+  })
 }
 
 /** True when nothing has been put in a form yet: loading something can use it instead of opening a tab. */

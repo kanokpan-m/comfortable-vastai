@@ -78,6 +78,10 @@ https://raw.githubusercontent.com/kanokpan-m/comfortable-vastai/refs/heads/main/
   pictures are read from their workflow or parameters; the model and LoRAs are matched to this
   instance's files. What isn't here is listed with where it can be downloaded (your library, Suggested, the
   picture's hash, then a search by name): **Install missing** gets it all, and the settings fill in when it is done.
+- **Serene tabs.** Each tab keeps its own setup and results. The bar shows the latest picture and
+  how many pictures are still in the queue. Drag a tab to move it, double-click or press F2 to rename it,
+  and middle-click to close it. Right-click a tab for more actions. **All tabs** lists every setup.
+  Alt+1 through Alt+9 switch tabs, Alt+T opens a tab, and Alt+W closes the current one.
 - **Retouch (Serene).** Fix or redraw parts of a finished picture, in a browser tab of its own. Paint over the
   part (brush, lasso, or **Find faces / hands** with the Face & hand detailer kit), say what goes there, pick
   Detail, Repair or Replace. Each painted spot is cut out with what is around it, redrawn at the model's full

@@ -4,7 +4,7 @@ import { onKeyStroke } from '@vueuse/core'
 import {
   Feather, ImagePlus, X, Plus, ChevronDown, LoaderCircle, Square, Download, Layers, SlidersHorizontal, CircleAlert, Shuffle,
   Brush, Spline, Images, PencilLine, GraduationCap, Gauge, Trash2, Eye, Sparkles, Maximize2, Check, LayoutGrid, ChevronRight, Zap,
-  ScanFace, ImageUp, Tags, Dices, Undo2, Copy, Wand2,
+  ScanFace, ImageUp, Tags, Dices, Undo2, Wand2,
 } from '@lucide/vue'
 import { api } from '../lib/api'
 import { go, route } from '../lib/route'
@@ -21,6 +21,7 @@ import Menu from '../components/ui/Menu.vue'
 import MaskPainter from '../components/MaskPainter.vue'
 import ModelThumb from '../components/ModelThumb.vue'
 import ModelPicker from '../components/ModelPicker.vue'
+import SereneTabs from '../components/SereneTabs.vue'
 import SereneViewer from '../components/SereneViewer.vue'
 import PromptBox from '../components/PromptBox.vue'
 import LoraCardDialog from '../components/LoraCardDialog.vue'
@@ -31,7 +32,7 @@ import { effectivePrompt, parseTagList, promptText, splitTags, tagKey } from '..
 import { openRetouch } from '../lib/retouch'
 import { HANDOVER, pastedPicture, readHandover } from '../lib/handover'
 import { fillIn, firstTry, heldInstalls, installRow, installSize, notShown, stillMissing } from '../lib/missing'
-import { openTabs, addTab, duplicateTab, closeTab, restoreTab, renameTab, moveTab, tabLabel, isEmptyForm } from '../lib/tabs'
+import { openTabs, addTab, duplicateTab, closeTab, restoreTab, renameTab, moveTab, tabLabel, tellApart, isEmptyForm } from '../lib/tabs'
 
 // One screen for every image model: settings on the left, pictures on the right. Pick a model, type,
 // press Generate (or Ideate for quick drafts to choose from), then Keep or Upscale the ones you like.
@@ -488,8 +489,17 @@ function request() {
   }
   return r
 }
+// Count submissions in their original tab even before ComfyUI returns the job IDs.
+const sending = reactive(new Set())
 async function queue(req, kind, tab = tabs.active) {
-  const r = await api.post('serene/run', req)
+  const pending = { tab, state: 'sent', count: (req.count || 1) * (req.runs || 1) }
+  sending.add(pending)
+  let r
+  try {
+    r = await api.post('serene/run', req)
+  } finally {
+    sending.delete(pending)
+  }
   const at = Date.now()
   const list = r.jobs || r.prompt_ids.map((id, i) => ({ prompt_id: id, seed: r.seeds?.[i] ?? r.seed, count: req.count || 1 }))
   addMany(list.map((j, i) => ({
@@ -555,7 +565,6 @@ const doneTiles = computed(() => tiles.value.filter((t) => t.state === 'done'))
 const waiting = computed(() => seenJobs.value.filter((j) => OPEN.includes(j.state)).length)
 const waitingPictures = computed(() => seenJobs.value.reduce((n, j) => n + (OPEN.includes(j.state) ? j.count || 1 : 0), 0))
 const waitingElsewhere = computed(() => jobs.value.reduce((n, j) => n + (OPEN.includes(j.state) && !seen(j) ? j.count || 1 : 0), 0))
-const busyTabs = computed(() => new Set(jobs.value.filter((j) => OPEN.includes(j.state)).map((j) => j.tab)))
 const progress = computed(() => {
   const p = app.comfy?.progress
   return p?.max ? (100 * p.value) / p.max : 0
@@ -903,7 +912,10 @@ onUnmounted(() => {
 })
 let closedTimer = null
 const titleOf = (name) => (name ? lib(name)?.name || short(name) : '')
-const labelOf = (t) => (t.id === tabs.active ? tabLabel({ name: t.name, form: f }, titleOf(f.model)) : tabLabel(t, titleOf(t.form.model)))
+const labelOf = (t) => {
+  const form = t.id === tabs.active ? f : t.form
+  return tabLabel({ name: t.name, form }, titleOf(form.model), 40)
+}
 /** Before the tab in view changes: its form, and what it shows, are put away. */
 function putAway() {
   const t = tabNow()
@@ -956,6 +968,7 @@ function tabForLoading() {
 }
 function shutTab(id, undo = true) {
   putAway()
+  const lastTab = tabs.tabs.length === 1
   const k = kept.get(id)
   if (k?.loaded?.url) URL.revokeObjectURL(k.loaded.url)
   kept.delete(id)
@@ -968,7 +981,8 @@ function shutTab(id, undo = true) {
     bringIn()
   }
   clearTimeout(closedTimer)
-  closed.value = undo && !isEmptyForm(gone.tab.form) ? { ...gone, label: tabLabel(gone.tab, titleOf(gone.tab.form.model)) } : null
+  closed.value = undo ? { ...gone, label: tabLabel(gone.tab, titleOf(gone.tab.form.model)),
+    spare: lastTab ? { id: tabs.active, form: JSON.stringify(f) } : null } : null
   if (closed.value) closedTimer = setTimeout(() => (closed.value = null), 20000)
 }
 function undoClose() {
@@ -976,7 +990,8 @@ function undoClose() {
   closed.value = null
   clearTimeout(closedTimer)
   if (!back) return
-  const spare = tabs.tabs.length === 1 && isEmptyForm(f) ? tabs.active : '' // the empty tab left when the last one was closed
+  // Only discard the automatic replacement if the user left it untouched.
+  const spare = tabs.active === back.spare?.id && !tabNow().name && JSON.stringify(f) === back.spare.form ? tabs.active : ''
   putAway()
   if (!restoreTab(tabs, back)) return
   if (spare) {
@@ -986,30 +1001,51 @@ function undoClose() {
   bringIn()
 }
 onUnmounted(() => clearTimeout(closedTimer))
-// a name typed over the tab (double-click); cleared, the tab is named after what is in it again
-const renaming = ref('')
-const renameText = ref('')
-function startRename(t) {
-  renameText.value = t.name || labelOf(t)
-  renaming.value = t.id
+/** Clearing a name switches back to the automatic title. */
+function nameTab(id, name) {
+  const t = tabs.tabs.find((x) => x.id === id)
+  if (t && name !== tabBar.value.find((x) => x.id === id)?.label) renameTab(tabs, id, name)
 }
-function endRename(keep) {
-  const t = tabs.tabs.find((x) => x.id === renaming.value)
-  renaming.value = ''
-  if (!keep || !t) return
-  const name = renameText.value.trim()
-  if (name !== labelOf(t)) renameTab(tabs, t.id, name)
+/** A copy of any tab, next to it (the bar's Duplicate). */
+function copyTabOf(id) {
+  switchTab(id)
+  copyTab()
 }
-let dragged = ''
-function dragTab(e, t) {
-  dragged = t.id
-  e.dataTransfer.effectAllowed = 'move'
-  e.dataTransfer.setData('text/plain', t.id)
+/** Closes several tabs at once (the bar's "Close the other tabs", "Close the tabs to the right"). */
+function shutMany(ids) {
+  if (ids.length > 1 && !confirm(`Close ${ids.length} tabs? Their setups will be removed. Pictures stay in the gallery.`)) return
+  for (const id of ids) shutTab(id, ids.length === 1)
 }
-function dropTab(t) {
-  if (dragged) moveTab(tabs, dragged, t.id)
-  dragged = ''
-}
+const shutOthers = (id) => shutMany(tabs.tabs.filter((t) => t.id !== id).map((t) => t.id))
+const shutAfter = (id) => shutMany(tabs.tabs.slice(tabs.tabs.findIndex((t) => t.id === id) + 1).map((t) => t.id))
+// What the bar shows of each tab: its name (two unnamed tabs on the same thing get a number), the last picture
+// made in it, how many pictures it still has to make.
+const tabBar = computed(() => {
+  const last = Object.create(null)
+  const waitingIn = Object.create(null)
+  for (const j of [...sending, ...jobs.value]) { // newest first
+    if (OPEN.includes(j.state)) waitingIn[j.tab] = (waitingIn[j.tab] || 0) + (j.count || 1)
+    else if (j.state === 'done' && !last[j.tab]) {
+      const file = (j.files || []).find(isImage)
+      if (file) last[j.tab] = file.path ? api.url('gallery/thumb', { path: file.path }) : viewUrl(file.view)
+    }
+  }
+  const labels = tellApart(tabs.tabs.map((t) => ({ label: labelOf(t), named: !!t.name })))
+  return tabs.tabs.map((t, i) => {
+    const form = t.id === tabs.active ? f : t.form
+    return { id: t.id, label: labels[i], thumb: last[t.id] || (form.image ? src(form.image) : ''), waiting: waitingIn[t.id] || 0,
+      edit: !!form.edit, hint: titleOf(form.model) }
+  })
+})
+// Alt+1 … Alt+9 show that tab, Alt+T opens a new one, Alt+W closes the one in view (the browser keeps Ctrl+T and Ctrl+W).
+onKeyStroke((e) => e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey && /^(Digit[1-9]|KeyT|KeyW)$/.test(e.code), (e) => {
+  if (app.paletteOpen || pickers.model || pickers.lora || look.open || painter.value || viewing.value >= 0 || e.repeat) return
+  e.preventDefault()
+  if (e.code === 'KeyT') return newTab()
+  if (e.code === 'KeyW') return shutTab(tabs.active)
+  const t = tabs.tabs[Number(e.code.slice(5)) - 1]
+  if (t) switchTab(t.id)
+})
 
 // ---- turbo's Download now: the run's pictures as one zip, or the ones since the last download from this browser -------
 const DL_KEY = 'comfortable-serene-turbo-downloads'
@@ -1107,52 +1143,29 @@ async function setHighvram(on) {
 </script>
 
 <template>
-  <div class="lg:flex lg:h-full lg:min-h-0">
+  <div class="min-w-0 lg:flex lg:h-full lg:min-h-0 lg:flex-col">
+    <SereneTabs :tabs="tabBar" :active="tabs.active" class="sticky top-0 z-20 shrink-0" @pick="switchTab" @add="newTab" @copy="copyTabOf" @close="shutTab"
+                @close-others="shutOthers" @close-after="shutAfter" @rename="nameTab" @move="(id, onto) => moveTab(tabs, id, onto)" />
+    <p v-if="closed" class="flex items-center gap-2 border-b border-stroke bg-panel px-4 py-1 text-xs text-fg2 lg:shrink-0" role="status">
+      <span class="min-w-0 truncate">Closed “{{ closed.label }}”</span>
+      <Btn size="sm" variant="ghost" @click="undoClose"><Undo2 class="size-3.5" /> Undo</Btn>
+    </p>
+
+    <div class="min-w-0 lg:flex lg:min-h-0 lg:flex-1">
     <!-- Settings ============================================================================================ -->
     <aside class="flex flex-col lg:w-[420px] lg:shrink-0 lg:border-r lg:border-stroke lg:bg-panel">
-      <!-- Tabs: several setups side by side, each a whole form of its own ---------------------------------------- -->
-      <div class="flex items-center gap-1 border-b border-stroke px-3 py-2">
-        <div class="flex min-w-0 flex-1 gap-0.5 overflow-x-auto rounded-lg border border-subtle bg-card p-0.5 [scrollbar-width:none]" role="tablist" aria-label="Setups">
-          <div v-for="t in tabs.tabs" :key="t.id" role="tab" tabindex="0" :aria-selected="t.id === tabs.active" draggable="true"
-               class="group/tab flex h-7 max-w-44 shrink-0 cursor-pointer items-center gap-1 rounded-md pl-2.5 pr-1 text-xs"
-               :class="t.id === tabs.active ? 'bg-selected font-medium text-fg' : 'text-fg2 hover:bg-hover hover:text-fg'"
-               :title="`${labelOf(t)} · double-click to rename, drag to move`"
-               @click="switchTab(t.id)" @keydown.enter.self="switchTab(t.id)" @keydown.space.self.prevent="switchTab(t.id)" @dblclick="startRename(t)"
-               @dragstart="dragTab($event, t)" @dragover.prevent @drop.prevent="dropTab(t)">
-            <LoaderCircle v-if="busyTabs.has(t.id)" class="size-3 shrink-0 animate-spin text-primary-hover" aria-label="Making pictures" />
-            <input v-if="renaming === t.id" v-model="renameText" maxlength="40" aria-label="Tab name" class="h-5 w-28 rounded border border-primary bg-panel px-1 text-xs font-normal text-fg outline-none"
-                   @vue:mounted="({ el }) => { el.focus(); el.select() }" @click.stop @dblclick.stop @keydown.enter.prevent="endRename(true)" @keydown.esc.stop="endRename(false)" @blur="endRename(true)" />
-            <span v-else class="truncate">{{ labelOf(t) }}</span>
-            <button class="shrink-0 rounded p-0.5 text-fg2 hover:bg-hover hover:text-fg focus-visible:opacity-100"
-                    :class="t.id !== tabs.active && 'opacity-0 group-hover/tab:opacity-100'" :aria-label="`Close ${labelOf(t)}`" title="Close this tab" @click.stop="shutTab(t.id)">
-              <X class="size-3" />
-            </button>
-          </div>
-        </div>
-        <button class="flex size-7 shrink-0 items-center justify-center rounded-md text-fg2 hover:bg-hover hover:text-fg" aria-label="New tab" title="New tab: an empty setup on this model" @click="newTab"><Plus class="size-4" /></button>
-        <button class="flex size-7 shrink-0 items-center justify-center rounded-md text-fg2 hover:bg-hover hover:text-fg" aria-label="Duplicate this tab" title="Duplicate this tab: the same setup, to change for another character or another try" @click="copyTab"><Copy class="size-3.5" /></button>
-      </div>
-      <p v-if="closed" class="flex items-center gap-2 border-b border-stroke px-4 py-1.5 text-xs text-fg2" role="status">
-        <span class="min-w-0 flex-1 truncate">Closed “{{ closed.label }}”</span>
-        <Btn size="sm" variant="ghost" @click="undoClose"><Undo2 class="size-3.5" /> Undo</Btn>
-      </p>
       <div class="min-h-0 flex-1 space-y-5 px-4 pb-6 pt-4 lg:overflow-y-auto">
-        <header class="flex items-center gap-3">
-          <div class="flex size-9 items-center justify-center rounded-lg bg-primary-soft text-primary-hover"><Feather class="size-[18px]" /></div>
-          <div class="min-w-0 flex-1">
-            <h1 class="text-[15px] font-semibold leading-tight">Serene</h1>
-            <p class="truncate text-xs text-fg2">Any model, any LoRAs, every tool</p>
-          </div>
-          <label v-if="opts" class="inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-md px-2.5 text-xs font-medium text-fg2 hover:bg-hover hover:text-fg"
-                 title="Load the settings a picture was made with: Serene, ComfyUI, A1111, Forge or Civitai pictures. You can also drop one here."
+        <header class="flex items-center gap-1">
+          <h1 class="mr-auto text-[15px] font-semibold">Serene</h1>
+          <label v-if="opts" class="inline-flex h-8 shrink-0 cursor-pointer items-center gap-1.5 rounded-md px-2 text-xs font-medium text-fg2 hover:bg-hover hover:text-fg"
+                 title="Load settings from a Serene, ComfyUI, A1111, Forge or Civitai picture. Drop a picture here or click to choose one."
                  @dragover.prevent @drop.prevent="loadSettings($event.dataTransfer.files[0])">
-            <LoaderCircle v-if="busy === 'settings'" class="size-4 animate-spin" /><ImageUp v-else class="size-4" /> From a picture
+            <LoaderCircle v-if="busy === 'settings'" class="size-4 animate-spin" /><ImageUp v-else class="size-4" /> Load settings
             <input type="file" class="sr-only" accept="image/png,image/jpeg,image/webp" @change="loadSettings($event.target.files[0]); $event.target.value = ''" />
           </label>
-          <Btn size="sm" variant="ghost" title="Fix or redraw parts of a finished picture, in a new tab" @click="openRetouch()"><Wand2 class="size-4" /> Retouch</Btn>
-          <Btn size="sm" variant="ghost" title="Train a LoRA" @click="go('train')"><GraduationCap class="size-4" /> Train</Btn>
+          <Btn size="sm" variant="ghost" title="Retouch a picture in a new browser tab" @click="openRetouch()"><Wand2 class="size-4" /><span class="max-sm:sr-only">Retouch</span></Btn>
+          <Btn size="sm" variant="ghost" title="Train a LoRA" @click="go('train')"><GraduationCap class="size-4" /><span class="max-sm:sr-only">Train</span></Btn>
         </header>
-
         <div v-if="loaded" class="flex gap-3 rounded-xl border border-primary bg-card p-2" role="status">
           <img :src="loaded.url" alt="" class="size-16 shrink-0 rounded-lg object-cover" />
           <div class="min-w-0 flex-1 text-xs">
@@ -1789,6 +1802,7 @@ async function setHighvram(on) {
         <Btn variant="secondary" @click="shown += SHOW_STEP">Show {{ Math.min(SHOW_STEP, tiles.length - shown) }} more of {{ tiles.length - shown }}</Btn>
       </div>
     </section>
+    </div>
 
     <ModelPicker v-model:open="pickers.model" title="Pick a model" description="Checkpoints and diffusion models on this instance." :items="modelItems" :selected="f.model ? [f.model] : []"
                  empty="No image model installed." @pick="(i) => pickModel(i.name)" />

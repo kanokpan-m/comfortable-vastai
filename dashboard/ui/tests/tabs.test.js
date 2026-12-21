@@ -1,7 +1,7 @@
 // Serene's tabs (src/lib/tabs.js). Run with: npm test.
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { openTabs, addTab, duplicateTab, closeTab, restoreTab, renameTab, moveTab, tabLabel, freeName, isEmptyForm } from '../src/lib/tabs.js'
+import { openTabs, addTab, duplicateTab, closeTab, restoreTab, renameTab, moveTab, tabLabel, freeName, isEmptyForm, tellApart, dragPosition } from '../src/lib/tabs.js'
 
 const names = (s) => s.tabs.map((t) => t.name || t.id)
 
@@ -137,6 +137,7 @@ test('a tab without a name is named after what is in it', () => {
   assert.equal(label('', ''), 'New tab')
   assert.equal(tabLabel(null), 'New tab')
   assert.equal(label('a very long first tag that goes on and on and on').length, 24)
+  assert.equal(tabLabel({}, 'Descriptive model name in the tab bar', 40), 'Descriptive model name in the tab bar')
 })
 
 test('an empty form', () => {
@@ -145,4 +146,31 @@ test('an empty form', () => {
   assert.ok(!isEmptyForm({ prompt: 'a' }))
   assert.ok(!isEmptyForm({ loras: [{ name: 'x' }] }))
   assert.ok(!isEmptyForm({ image: 'x.png' }))
+})
+
+test('unnamed tabs on the same thing are told apart, typed names stay', () => {
+  assert.deepEqual(tellApart([{ label: 'knight' }, { label: 'mage' }, { label: 'knight' }, { label: 'knight', named: true }, { label: 'knight' }]),
+    ['knight', 'mage', 'knight 2', 'knight', 'knight 4'])
+  assert.deepEqual(tellApart([]), [])
+  assert.deepEqual(tellApart([{ label: 'constructor' }, { label: 'constructor' }]), ['constructor', 'constructor 2'])
+})
+
+test('drag moves at the midpoint and stops at the ends even with edge scrolling', () => {
+  assert.deepEqual(dragPosition(1, 4, 160, 79), { to: 1, offset: 79 })
+  assert.deepEqual(dragPosition(1, 4, 160, 81), { to: 2, offset: 81 })
+  assert.deepEqual(dragPosition(1, 4, 160, -420), { to: 0, offset: -160 })
+  assert.deepEqual(dragPosition(1, 4, 160, 820), { to: 3, offset: 320 })
+  assert.deepEqual(dragPosition(0, 1, 160, 180), { to: 0, offset: 0 })
+})
+
+test('moved and renamed tabs reload with the same selected setup, input and controls', () => {
+  const s = openTabs(null, { prompt: 'first' })
+  const a = s.tabs[0]
+  const b = addTab(s, { image: 'source.png', controls: [{ image: 'pose.png', strength: 0.7 }] })
+  const c = addTab(s, { prompt: 'last' })
+  renameTab(s, b.id, 'Red scarf')
+  moveTab(s, b.id, a.id)
+  const loaded = openTabs(JSON.parse(JSON.stringify(s)))
+  assert.equal(loaded.active, c.id)
+  assert.deepEqual(loaded.tabs, [b, a, c])
 })
