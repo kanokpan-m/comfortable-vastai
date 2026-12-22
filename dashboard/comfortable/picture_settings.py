@@ -44,7 +44,9 @@ def texts(data):
     out = {}
     with Image.open(io.BytesIO(data)) as im:
         out.update({str(k): v for k, v in (im.info or {}).items() if isinstance(v, str)})
-        exif = im.getexif() if hasattr(im, "getexif") else None
+        # Pillow's PNG getexif() loads all pixels to search for a trailing eXIf chunk.
+        # Local imports already put every metadata chunk before IEND and omit IDAT.
+        exif = im.getexif() if im.format != "PNG" or "exif" in im.info else None
         if exif:
             for v in exif.values():
                 if isinstance(v, str) and ":" in v:
@@ -83,8 +85,29 @@ def from_serene(text):
     if not isinstance(d, dict):
         raise ValueError("Not Serene settings")
     keep = ("model", "folder", "family", "prompt", "negative", "width", "height", "loras", "vae", "steps", "cfg", "sampler", "scheduler",
-            "seed", "fast", "edit", "denoise", "detailers", "source", "references", "reference_strength", "upscaler", "shift", "controls")
-    return {k: d[k] for k in keep if k in d and d[k] is not None}
+            "seed", "fast", "edit", "image", "mask", "mask_grow", "denoise", "detailers", "source", "references", "reference_strength",
+            "upscaler", "shift", "controls")
+    settings = {k: d[k] for k in keep if k in d and d[k] is not None}
+    # The request can omit defaults. Replay the values the graph actually used, even after a preset changes.
+    used = d.get("used")
+    if isinstance(used, dict):
+        for k in ("steps", "cfg", "sampler", "scheduler", "denoise", "width", "height", "count"):
+            if used.get(k) is not None:
+                settings[k] = used[k]
+    return settings
+
+
+def _serene_batch(prompt):
+    """Older Serene and Turbo stamps omitted the batch size. Their graph still has it."""
+    try:
+        graph = json.loads(prompt)
+    except ValueError:
+        return None
+    if isinstance(graph, dict):
+        for key, field in (("batch", "amount"), ("latent", "batch_size")):
+            node = graph.get(key)
+            if isinstance(node, dict) and isinstance(node.get("inputs"), dict):
+                return node["inputs"].get(field)
 
 
 def _link(v):
@@ -274,7 +297,11 @@ def from_graph(graph):
             break
         if cls in LORA_LOADERS and isinstance(mins.get("lora_name"), str):
             sm = mins.get("strength_model", 1.0)
-            loras.append({"name": mins["lora_name"], "strength": sm if isinstance(sm, (int, float)) else 1.0})
+            sc = mins.get("strength_clip", 0 if cls == "LoraLoaderModelOnly" else sm)
+            lora = {"name": mins["lora_name"], "strength": sm if isinstance(sm, (int, float)) else 1.0}
+            if isinstance(sc, (int, float)) and sc != sm:
+                lora["strength_clip"] = sc
+            loras.append(lora)
         link = _link(mins.get("model"))
     if loras:
         out["loras"] = list(reversed(loras))
@@ -284,6 +311,10 @@ def from_graph(graph):
         hops += 1
         lnode = graph[str(lat[0])]
         lins = lnode.get("inputs") or {}
+        if lnode.get("class_type") in (*LATENTS, "RepeatLatentBatch"):
+            count = _value(graph, lins.get("batch_size", lins.get("amount")))
+            if type(count) is int and count > 1:
+                out.setdefault("count", count)
         if lnode.get("class_type") in LATENTS:
             for k in ("width", "height"):
                 v = _value(graph, lins.get(k), (k, "value", "int"))
@@ -540,6 +571,18 @@ def read(data, filename="", have=None, library=(), inputs=None):
     if settings is None:
         raise ValueError(f"{filename or 'This picture'} carries no settings (none saved in it, or a site removed them)")
     notes, missing = [], []
+    if source in ("serene", "comfyui"):
+        from . import serene
+        if settings.get("mask"):
+            settings.setdefault("mask_grow", 8)  # before Mask Studio, the graph grew masks by 8 pixels
+        count = settings.pop("count", None)
+        if source == "serene" and count is None and t.get("prompt"):
+            count = _serene_batch(t["prompt"])
+        if type(count) is int and 1 < count <= serene.MAX_BATCH:
+            settings["count"] = count
+            notes.append(f"This picture shares a seed with a batch of {count}. Generate will replay all {count} pictures.")
+        elif count is not None and count != 1:
+            notes.append("The saved batch size is unsupported. Generating one picture may give a different result.")
     if settings.pop("from_picture", False):
         notes.append("It was made from a start picture: that picture isn't in the file, so this starts from an empty one.")
     if source != "serene":
@@ -548,6 +591,21 @@ def read(data, filename="", have=None, library=(), inputs=None):
         if inputs is None:
             from . import config
             inputs = config.COMFY_DIR / "input"
+        for key, label in (("image", "start picture"), ("mask", "mask")):
+            name = settings.get(key)
+            if name and (not isinstance(name, str) or not _input_file(inputs, name)):
+                settings.pop(key)
+                notes.append(f"The original {label} is missing. Add it again to reproduce this picture.")
+        if not settings.get("image"):
+            settings.pop("mask", None)
+        if settings.get("upscaler") and not _match(settings["upscaler"], have.get("upscale_models", ())):
+            notes.append("The original upscale model is missing. Install it to reproduce this picture.")
+            settings.pop("upscaler")
+        if settings.get("references"):
+            refs = settings["references"]
+            settings["references"] = [r for r in refs if isinstance(r, str) and _input_file(inputs, r)]
+            if len(settings["references"]) != len(refs):
+                notes.append("Some reference pictures are missing. Add them again to reproduce this picture.")
         fid = _family(settings, library)
         settings, more = resolve(settings, have, library, inputs if Path(inputs).is_dir() else None, missing)
         notes += more
@@ -558,6 +616,11 @@ def read(data, filename="", have=None, library=(), inputs=None):
         if k in settings:
             try:
                 settings[k] = int(settings[k])
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 settings.pop(k)
+    if not 0 <= settings.get("seed", -1) < 2 ** 64:
+        settings.pop("seed", None)
+        notes.append("No usable seed was saved. A new seed will give a different picture.")
+    elif settings["seed"] >= 2 ** 53:
+        settings["seed"] = str(settings["seed"])  # JSON numbers lose precision in a browser
     return {"source": source, "settings": settings, "notes": notes, "size": size, "missing": missing}

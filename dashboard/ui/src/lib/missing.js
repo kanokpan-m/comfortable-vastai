@@ -32,7 +32,8 @@ export function fillIn(form, settings, first, { models = [], families = {}, fami
   if (settings.fast && !first.fast && !form.fast && fam?.fast) { form.fast = true; n++ }
   ;(settings.loras || []).forEach((l, i) => {
     if (first.loras.includes(l.name) || form.loras.some((x) => x.name === l.name)) return
-    form.loras.splice(Math.min(i, form.loras.length), 0, { name: l.name, strength: l.strength ?? 1, title: title(l.name), on: true, tags: true })
+    form.loras.splice(Math.min(i, form.loras.length), 0, { name: l.name, strength: l.strength ?? 1,
+      ...(l.strength_clip != null && { strength_clip: l.strength_clip }), title: title(l.name), on: true, tags: true })
     n++
   })
   if (settings.vae && !first.vae && !form.vae) { form.vae = settings.vae; n++ }

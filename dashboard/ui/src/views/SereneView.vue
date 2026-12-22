@@ -30,6 +30,7 @@ import { loadTools, toolState } from '../lib/sereneTools'
 import { cardOf, cardPicture, isIn, putIn, shared, takeOut } from '../lib/loraCards'
 import { effectivePrompt, parseTagList, promptText, splitTags, tagKey } from '../lib/prompt'
 import { openRetouch } from '../lib/retouch'
+import { settingsPart } from '../lib/pictureHead'
 import { HANDOVER, pastedPicture, readHandover } from '../lib/handover'
 import { fillIn, firstTry, heldInstalls, installRow, installSize, notShown, stillMissing } from '../lib/missing'
 import { openTabs, addTab, duplicateTab, closeTab, restoreTab, renameTab, moveTab, tabLabel, tellApart, isEmptyForm } from '../lib/tabs'
@@ -282,8 +283,11 @@ function addPool(list) {
   app.toast(`${list.label}: each picture gets one at random`, 'success', 'In Variety across pictures, below.')
 }
 
-const sentPrompt = computed(() => withQuality(effectivePrompt(f.prompt, { off: f.groupsOff, drop: dropped.value })))
+// Keep an imported prompt byte-for-byte until it is edited. Reformatting commas or line breaks can change the tokens.
+const sentPrompt = computed(() => f.prompt === f.literalPrompt && !f.quality.on && !f.groupsOff.length && !dropped.value.size
+  ? f.prompt : withQuality(effectivePrompt(f.prompt, { off: f.groupsOff, drop: dropped.value })))
 const sentNegative = computed(() => {
+  if (f.negative === f.literalNegative && !f.quality.on && !f.negGroupsOff.length) return f.negative
   const n = effectivePrompt(f.negative, { off: f.negGroupsOff })
   return n || (f.quality.on && f.quality.negative && fam.value?.negative === 'text' ? fam.value.default_negative || '' : '')
 })
@@ -413,6 +417,7 @@ function openStudio(tile = null, mix = false) {
         sizeFrom(src(image))
       }
       f.mask = name
+      f.maskGrow = 0
       open.tools = true
       app.toast('Mask applied', 'success')
       return key(name)
@@ -480,6 +485,9 @@ const problems = computed(() => {
   else if (!fam.value) p.push('Choose what kind of model this is.')
   else if (fam.value.missing.length) p.push(`${fam.value.label} also needs ${fam.value.missing.join(' and ')}.`)
   if (f.edit && !f.image) p.push('Add the picture to edit.')
+  if (!f.randomSeed && (!/^\d{1,20}$/.test(f.seed) || BigInt(f.seed) > 18446744073709551615n)) {
+    p.push('Enter a whole seed between 0 and 18446744073709551615.')
+  }
   return p
 })
 const clampInt = (v, lo, hi, d) => Math.max(lo, Math.min(hi, Math.round(Number(v)) || d))
@@ -508,19 +516,23 @@ function request() {
     model: f.model, folder: picked.value?.folder, family: familyId.value, prompt: sentPrompt.value,
     negative: sentNegative.value, width: f.width, height: f.height,
     // what was typed (groups, LoRA tags) for "Use its settings" and Load settings: saved in the picture too
-    source: { prompt: f.prompt, negative: f.negative, groupsOff: [...f.groupsOff], negGroupsOff: [...f.negGroupsOff] },
+    source: { prompt: f.prompt, negative: f.negative, groupsOff: [...f.groupsOff], negGroupsOff: [...f.negGroupsOff],
+      quality: { ...f.quality, custom: f.quality.style === 'custom' ? f.quality.custom : '' } },
     count: clampInt(f.count, 1, limits.value.max_count, 1), batch: clampInt(f.batch, 1, limits.value.max_batch, limits.value.batch),
     fast: f.fast && !!fam.value?.fast, draft: f.draft && !!fam.value?.draft, replace: f.replace,
-    loras: f.loras.filter((l) => l.on !== false).map((l) => ({ name: l.name, strength: Number(l.strength) })), vae: f.vae || undefined,
+    loras: f.loras.filter((l) => l.on !== false).map((l) => ({ name: l.name, strength: Number(l.strength), strength_clip: l.strength_clip })), vae: f.vae || undefined,
     steps: f.steps || undefined, cfg: f.cfg ?? undefined, sampler: f.sampler || undefined, scheduler: f.scheduler || undefined,
-    seed: f.randomSeed ? undefined : Number(f.seed) || 0, edit: f.edit, modifiers: modifiers(),
+    seed: f.randomSeed ? undefined : f.seed || 0, edit: f.edit, modifiers: modifiers(), shift: f.shift,
   }
-  if (f.image && canImage.value) Object.assign(r, { image: f.image, mask: f.mask || undefined, mask_grow: f.mask ? 0 : undefined, denoise: Number(f.denoise) })
+  if (f.image && canImage.value) Object.assign(r, {
+    image: f.image, mask: f.mask || undefined, mask_grow: f.mask ? f.maskGrow ?? 0 : undefined, denoise: Number(f.denoise),
+  })
+  if (r.image && r.image === f.upscaleInput) r.upscaler = f.upscaler
   if (fam.value?.control && usedControls.value.length) r.controls = usedControls.value
   if (fam.value?.reference && f.references.length) Object.assign(r, { references: f.references, reference_strength: Number(f.referenceStrength) })
   if (detailUsed.value) {
     r.detailers = f.detailers.filter((d) => d.on !== false)
-      .map((d) => ({ detector: d.detector || detail.value.default, denoise: Number(d.denoise), prompt: d.prompt || undefined }))
+      .map((d) => ({ detector: d.detector || detail.value.default, denoise: Number(d.denoise), steps: d.steps, prompt: d.prompt || undefined }))
   }
   return r
 }
@@ -739,22 +751,40 @@ watch([opts, () => route.value.query.edit, () => route.value.query.open], async 
   if (route.value.view === 'serene' && (route.value.query.edit || route.value.query.open)) go('serene')
 }, { immediate: true })
 /** Puts a request's settings in the form: a result's (Use its settings) or a picture's (Load settings). */
-function applySettings(r, { size = true } = {}) {
+function applySettings(r) {
   const typed = r.source || {}
+  const defaults = blank()
   if (r.model) pickModel(r.model)
   const known = (v, list) => (v && (!list?.length || list.includes(v)) ? v : '')
+  // A loaded tab starts as a copy. No other tab's inputs, draft mode or random modifiers belong to this job.
   Object.assign(f, {
-    family: r.family && !picked.value?.family ? r.family : f.family,
-    prompt: typed.prompt ?? r.prompt ?? f.prompt, negative: typed.negative ?? r.negative ?? '',
+    family: r.family || f.family, draft: false, replace: false, mods: defaults.mods,
+    seed: r.seed ?? 0, randomSeed: r.seed == null, count: r.count || 1, batch: r.count > 1 ? r.count : limits.value.batch,
+    edit: !!r.edit, image: r.image || '', mask: r.mask || '', maskGrow: r.mask_grow ?? 0, denoise: r.image ? r.denoise ?? defaults.denoise : defaults.denoise,
+    references: [...(r.references || [])], referenceStrength: r.reference_strength ?? defaults.referenceStrength, controls: [],
+    upscaler: r.upscaler || '', upscaleInput: r.upscaler ? r.image : '', shift: r.shift,
+    detailOn: false, detailers: defaults.detailers, quality: { ...defaults.quality, ...typed.quality },
+    prompt: typed.prompt ?? r.prompt ?? '', negative: typed.negative ?? r.negative ?? '', literalPrompt: null, literalNegative: null,
     groupsOff: typed.groupsOff || [], negGroupsOff: typed.negGroupsOff || [],
-    loras: (r.loras || []).map((l) => ({ name: l.name, strength: l.strength ?? 1, title: lib(l.name)?.name || short(l.name), on: true, tags: true })),
-    fast: !!r.fast && !!fam.value?.fast, vae: r.vae || '', steps: r.steps || null, cfg: r.cfg ?? null,
+    loras: (r.loras || []).map((l) => ({ name: l.name, strength: l.strength ?? 1, strength_clip: l.strength_clip, title: lib(l.name)?.name || short(l.name), on: true, tags: true })),
+    vae: r.vae || '', steps: r.steps || null, cfg: r.cfg ?? null,
     sampler: known(r.sampler, opts.value?.samplers), scheduler: known(r.scheduler, opts.value?.schedulers),
   })
-  if (r.seed != null) Object.assign(f, { seed: r.seed, randomSeed: false })
-  if (Array.isArray(r.detailers)) {
+  f.fast = !!r.fast && !!fam.value?.fast
+  sizeFromImage.value = false
+  open.variety = false
+  open.tools = !!(f.image || f.edit || f.references.length)
+  // Keep editable groups only if they still produce exactly the text saved in the picture.
+  if (!r.source || sentPrompt.value !== (r.prompt ?? '') || sentNegative.value !== (r.negative ?? '')) {
+    f.quality.on = false
+    f.groupsOff = []
+    f.negGroupsOff = []
+    f.prompt = f.literalPrompt = r.prompt ?? ''
+    f.negative = f.literalNegative = r.negative ?? ''
+  }
+  if (!r.quick && Array.isArray(r.detailers)) {
     f.detailOn = r.detailers.length > 0
-    if (r.detailers.length) f.detailers = r.detailers.map((d) => ({ detector: d.detector || '', denoise: d.denoise ?? 0.4, prompt: d.prompt || '', on: true }))
+    if (r.detailers.length) f.detailers = r.detailers.map((d) => ({ detector: d.detector || '', denoise: d.denoise ?? 0.4, steps: d.steps, prompt: d.prompt || '', on: true }))
   }
   if (Array.isArray(r.controls) && r.controls.length) { // its ControlNets: a model or picture that isn't here is chosen again
     f.controls = r.controls.map((c) => ({
@@ -764,10 +794,9 @@ function applySettings(r, { size = true } = {}) {
     }))
     open.tools = true
   }
-  if (size && r.width && r.height) {
+  if (r.width && r.height) {
     f.width = round16(r.width)
     f.height = round16(r.height)
-    sizeFromImage.value = false
     const ratio = r.width / r.height
     f.aspect = Object.keys(ASPECTS).reduce((best, a) => (Math.abs(ASPECTS[a] - ratio) < Math.abs(ASPECTS[best] - ratio) ? a : best), '1:1')
     const [w, h] = sized(ASPECTS[f.aspect])
@@ -776,7 +805,7 @@ function applySettings(r, { size = true } = {}) {
 }
 function useSettings(t) {
   viewing.value = -1
-  applySettings({ ...(t.job.req || {}), seed: t.job.seed }, { size: t.job.kind !== 'upscale' })
+  applySettings({ ...(t.job.req || {}), seed: t.job.seed })
   app.toast('Settings and seed loaded', 'success')
 }
 
@@ -785,12 +814,21 @@ function useSettings(t) {
 // loaded from, when it went into a tab of its own}
 const loaded = ref(null)
 const SOURCE = {
-  serene: 'Made in Serene: every setting is back, seed included.',
+  serene: 'Loaded the settings saved by Serene.',
   comfyui: 'Made in ComfyUI: read from the workflow saved in it.',
   a1111: 'Made in A1111, Forge or Civitai: read from its parameters.',
 }
 async function readSettings(file, path) {
   if (path) return api.post('serene/settings', { path })
+  const part = await settingsPart(file)
+  try {
+    return await uploadSettings(part)
+  } catch (e) {
+    if (part === file || !/isn't a picture/.test(e.message)) throw e
+    return uploadSettings(file) // Older dashboards may require the complete file.
+  }
+}
+async function uploadSettings(file) {
   const fd = new FormData()
   fd.append('file', file, file.name || 'picture.png')
   const res = await fetch(api.url('serene/settings'), { method: 'POST', body: fd })
@@ -1692,7 +1730,7 @@ async function setHighvram(on) {
               <p v-else class="text-xs text-muted">{{ fam.label }} Turbo runs its own fixed 8 steps.</p>
               <div class="flex flex-wrap items-center gap-3">
                 <Toggle v-model="f.randomSeed" label="New seed each run" class="flex-1" />
-                <input v-if="!f.randomSeed" v-model.number="f.seed" type="number" class="h-8 w-36 rounded-md border border-subtle bg-panel px-2 text-sm" aria-label="Seed" />
+                <input v-if="!f.randomSeed" v-model.trim="f.seed" inputmode="numeric" pattern="[0-9]+" class="h-8 w-48 rounded-md border border-subtle bg-panel px-2 text-sm" aria-label="Seed" />
               </div>
               <label class="flex items-center justify-between gap-3"><span class="text-fg2">Ideate makes</span>
                 <select v-model.number="f.ideas" class="h-8 rounded-md border border-subtle bg-panel px-2 text-xs">

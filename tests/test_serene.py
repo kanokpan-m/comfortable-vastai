@@ -3,6 +3,7 @@ trainer (trainer.py): which nodes a request turns into and how they are wired. C
 """
 import asyncio
 import io
+import json
 import os
 import sys
 import tempfile
@@ -809,6 +810,73 @@ class PictureSettingsTests(unittest.TestCase):
         r = picture_settings.read(self.png(serene=json.dumps(stamp)), "x.png", have, [], inputs)
         self.assertEqual(r["settings"]["controls"], [{**controls[0], "model": "sdxl/openpose_xl.safetensors"}, {}])
         self.assertEqual(len(r["notes"]), 2)  # the second's ControlNet and its picture aren't here
+
+    def test_metadata_only_png_and_jpeg(self):
+        from PIL import Image
+        # The browser removes IDAT chunks, keeping the metadata and IEND.
+        data = self.png(serene=json.dumps({"prompt": "a hillside", "seed": 0}))
+        head = data[:data.index(b"IDAT") - 4] + data[-12:]
+        self.assertEqual(self.read(head), self.read(data))
+        self.assertEqual(self.read(head)["settings"]["seed"], 0)
+        data = self.png()
+        with self.assertRaisesRegex(ValueError, "carries no settings"):
+            self.read(data[:data.index(b"IDAT") - 4] + data[-12:])
+        # JPEG uploads stop at the scan, after the EXIF UserComment.
+        exif = Image.Exif()
+        params = "clouds\nSteps: 20, Sampler: Euler, CFG scale: 6, Seed: 99, Size: 320x256"
+        exif.get_ifd(0x8769)[0x9286] = b"UNICODE\x00" + params.encode("utf-16-be")
+        buf = io.BytesIO()
+        Image.new("RGB", (320, 256)).save(buf, "JPEG", exif=exif)
+        data = buf.getvalue()
+        head = data[:data.index(b"\xff\xda") + 2] + b"\x00\x02\xff\xd9"
+        self.assertEqual(self.read(head), self.read(data))
+        self.assertEqual(self.read(head)["settings"]["seed"], 99)
+
+    def test_replay_old_and_new_batches_with_defaults_and_large_seed(self):
+        req = {"model": "Illustrious/WAI-Nsfw-Illustrious-17.safetensors", "folder": "checkpoints",
+               "prompt": "rain over the hills", "seed": 2 ** 64 - 3, "count": 4, "width": 832, "height": 1216,
+               "loras": [{"name": "style/veera.safetensors", "strength": 0.35}]}
+        graph, used = serene.build(req, self.HAVE)
+        stamp = serene.stamp(req, used, {})
+        self.assertEqual(stamp["used"]["count"], 4)
+        for old in (False, True):
+            chunks = {}
+            if old:
+                stamp["used"].pop("count")
+                chunks["prompt"] = json.dumps(graph)
+            data = self.read(self.png(serene=json.dumps(stamp), **chunks))
+            s = data["settings"]
+            self.assertEqual(s["count"], 4)
+            self.assertIn("batch of 4", data["notes"][0])
+            self.assertEqual(s["seed"], str(req["seed"]))
+            for key in ("cfg", "steps", "sampler", "scheduler"):
+                self.assertEqual(s[key], used[key])
+            replay = serene.plan({**s, "batch": s["count"]})[0][0]
+            self.assertEqual(serene.build(replay, self.HAVE)[0], graph)
+
+    def test_start_mask_and_references_must_still_exist(self):
+        from comfortable import picture_settings
+        stamp = {"image": "photo.png", "mask": "mask.png", "mask_grow": 0, "seed": 13, "references": ["ref.png"],
+                 "denoise": 0.4, "used": {"denoise": 0.55, "width": 896, "height": 1024}}
+        data = self.png(serene=json.dumps(stamp))
+        with tempfile.TemporaryDirectory() as temp:
+            for name in ("photo.png", "mask.png", "ref.png"):
+                (Path(temp) / name).touch()
+            s = picture_settings.read(data, have=self.HAVE, inputs=temp)["settings"]
+            self.assertEqual((s["image"], s["mask"], s["mask_grow"], s["references"]), ("photo.png", "mask.png", 0, ["ref.png"]))
+            self.assertEqual(s["denoise"], 0.55)
+        missing = picture_settings.read(data, have=self.HAVE, inputs=temp)
+        self.assertNotIn("image", missing["settings"])
+        self.assertNotIn("mask", missing["settings"])
+        self.assertFalse(missing["settings"]["references"])
+        self.assertEqual(len(missing["notes"]), 3)
+
+    def test_comfy_workflow_keeps_batch_and_separate_clip_strength(self):
+        g = self.plain_graph(controlnet=False)
+        g["5"]["inputs"]["batch_size"] = 3
+        g["2"]["inputs"]["strength_clip"] = 0.25
+        s = self.read(self.png(prompt=json.dumps(g)))["settings"]
+        self.assertEqual((s["count"], s["loras"][0]["strength_clip"]), (3, 0.25))
 
     def test_comfyui_graph_followed_back_from_the_sampler(self):
         import json

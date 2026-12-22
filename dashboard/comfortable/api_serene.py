@@ -40,7 +40,15 @@ async def serene_tools_install(request):
 
 @routes.post("/api/serene/run")
 async def serene_run(request):
-    return ok(await serene.run(await _body(request)))
+    result = await serene.run(await _body(request))
+    # ComfyUI accepts 64-bit seeds. Keep them exact across JSON and the browser's job history.
+    for job in result["jobs"]:
+        if job["seed"] >= 2 ** 53:
+            job["seed"] = job["request"]["seed"] = str(job["seed"])
+    result["seeds"] = [job["seed"] for job in result["jobs"]]
+    if result["seed"] >= 2 ** 53:
+        result["seed"] = str(result["seed"])
+    return ok(result)
 
 
 @routes.post("/api/serene/reuse")
@@ -185,7 +193,6 @@ async def serene_settings(request):
     """Settings a picture was made with, as Serene's form: a multipart field 'file' (a picture from this device)
     or JSON {"path": a gallery path} / {"view": a result}. Reads Serene's own stamp, ComfyUI's graph or
     A1111/Forge/Civitai parameters and matches the model and LoRAs to what is installed."""
-    library = request.app["store"].all("library") if "store" in request.app else []
     if request.content_type.startswith("multipart/"):
         reader = await request.multipart()
         field = await reader.next()
@@ -204,7 +211,12 @@ async def serene_settings(request):
         else:
             path = gallery.file_path(str(b.get("path") or ""))
             data, name = await asyncio.to_thread(path.read_bytes), path.name
-    return ok(await asyncio.to_thread(picture_settings.read, data, name, serene._installed(), library))
+    store = request.app.get("store")
+
+    def read_settings():
+        return picture_settings.read(data, name, serene._installed(), store.all("library") if store else [])
+
+    return ok(await asyncio.to_thread(read_settings))
 
 
 @routes.post("/api/serene/settings/missing")

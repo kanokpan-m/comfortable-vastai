@@ -95,6 +95,7 @@ BATCH = 8           # pictures in one job when a press makes more: what a GPU ta
 MAX_BATCH = 64
 MAX_COUNT = 10000   # pictures in one press: a typing mistake guard (turbo is for nonstop runs)
 SEED_RANGE = 2 ** 50
+MAX_SEED = 2 ** 64 - 1
 JUMP = (10 ** 12, 2 ** 49)  # the extreme seed jumper: each picture this far (at random) from the one before
 
 # Quality tags, as the catalog's starters and model pages write them (illustrious-* starters; the anima-turbo
@@ -388,7 +389,7 @@ def build(req, have=None):
     steps = _num(req.get("steps"), s["steps"], 1, 200, int)
     cfg = _num(req.get("cfg"), s["cfg"], 0.0, 30.0)
     sampler, scheduler = str(req.get("sampler") or s["sampler"]), str(req.get("scheduler") or s["scheduler"])
-    seed = _num(req.get("seed"), None, -1, 2 ** 63, int)
+    seed = _num(req.get("seed"), None, -1, MAX_SEED, int)
     if seed is None or seed < 0:
         seed = random.randint(0, 2 ** 50)
 
@@ -679,7 +680,7 @@ def plan(req):
     runs = _num(req.get("runs"), 1, 1, MAX_COUNT, int)
     total = min(MAX_COUNT, count * runs)
     batch = _num(req.get("batch"), BATCH, 1, MAX_BATCH, int)
-    seed = _num(req.get("seed"), None, -1, 2 ** 63, int)
+    seed = _num(req.get("seed"), None, -1, MAX_SEED, int)
     if seed is None or seed < 0:
         seed = random.randint(0, SEED_RANGE)
     mods = req.get("modifiers") or {}
@@ -687,13 +688,13 @@ def plan(req):
     jump = bool(mods.get("seed_jump"))
     choices = any(_CHOICE.search(str(req.get(k) or "")) for k in ("prompt", "negative"))
     if not (runs > 1 or jump or choices or _pools(mods) or _sweep(mods) or _shapes(mods)):
-        return [({**base, "count": min(batch, total - i), "seed": seed + i // batch}, min(batch, total - i), {})
+        return [({**base, "count": min(batch, total - i), "seed": (seed + i // batch) & MAX_SEED}, min(batch, total - i), {})
                 for i in range(0, total, batch)]
     rng = random.Random(seed)
     jobs, s = [], seed
     for i in range(total):
         if i:
-            s = (s + rng.randint(*JUMP)) % SEED_RANGE if jump else s + 1
+            s = (s + rng.randint(*JUMP)) % SEED_RANGE if jump else (s + 1) & MAX_SEED
         r, what = vary_one(base, rng, mods, i, total)
         jobs.append(({**r, "count": 1, "seed": s}, 1, what))
     return jobs
@@ -704,7 +705,9 @@ def stamp(r, used, what):
     keep = {k: v for k, v in r.items() if k not in ("replace", "runs", "count", "batch", "modifiers", "quick") and v not in (None, "")}
     if what.get("varied"):
         keep.pop("source", None)  # the typed prompt no longer gives this picture's prompt
-    numbers = {k: used[k] for k in ("steps", "cfg", "sampler", "scheduler", "denoise", "width", "height") if used.get(k) is not None}
+    if not used.get("detailers"):
+        keep.pop("detailers", None)  # quick jobs bypass the requested detail passes
+    numbers = {k: used[k] for k in ("steps", "cfg", "sampler", "scheduler", "denoise", "width", "height", "count") if used.get(k) is not None}
     return {**keep, "seed": used["seed"], "family": used["family"], "used": numbers, "v": 1}
 
 
