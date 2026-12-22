@@ -1,7 +1,18 @@
 // Pictures from outside Serene (src/lib/handover.js). Run with: npm test.
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { HANDOVER, MAX_BYTES, pastedPicture, readHandover } from '../src/lib/handover.js'
+import { HANDOVER, MAX_BYTES, pastedPicture, pastedSource, readHandover } from '../src/lib/handover.js'
+
+test('copies of a result or thumbnail from this dashboard can recover settings from the original', () => {
+  const from = (src) => pastedSource('<img alt="picture" src="' + src + '">', 'https://example.org/gpu/1/#/serene')
+  assert.deepEqual(from('api/create/view?filename=a.png&amp;subfolder=cat&amp;type=output'), { view: { filename: 'a.png', subfolder: 'cat', type: 'output' } })
+  assert.deepEqual(from('/gpu/1/api/gallery/thumb?path=a%20b.png'), { path: 'a b.png' })
+  assert.deepEqual(from('api/gallery/file?path=test%2Fa.png'), { path: 'test/a.png' })
+  for (const src of ['https://elsewhere.com/gpu/1/api/gallery/file?path=a.png', '/gpu/2/api/gallery/file?path=a.png',
+    'api/create/view?filename=a.png&type=input', 'api/gallery/file?path=..%2Fa.png', 'api/other?path=a.png', 'data:image/png;base64,abc'])
+    assert.equal(from(src), null)
+  assert.equal(pastedSource('', 'https://example.org/'), null)
+})
 
 const png = (name = 'a.png') => new File([new Uint8Array([1, 2, 3])], name, { type: 'image/png' })
 const paste = (o, target) => ({ target, clipboardData: { files: o.files || [], items: o.items || [], getData: (k) => (k === 'text/plain' ? o.text || '' : '') } })

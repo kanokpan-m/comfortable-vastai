@@ -48,7 +48,7 @@ https://raw.githubusercontent.com/kanokpan-m/comfortable-vastai/refs/heads/main/
   swaps and every other setting; progress and results on the same screen.
 - **Serene.** The easy-to-use side of Comfortable (Comfortable works inside ComfyUI; Serene is the convenient version of it): one screen for every image model, with no workflow to pick: choose any installed
   model (SDXL / Illustrious / Pony, Anima, Z-Image, Krea 2, MOSS-Image, Qwen-Image 2.1), any VAE,
-  as many LoRAs as you like, and switch tools on: start picture (choose a file, paste one with Ctrl+V, or
+  as many LoRAs as you like, and switch tools on: start picture (choose a file, paste one with Ctrl+V and choose **Start from this image**, or
   have another app hand one over, see `dashboard/ui/src/lib/handover.js`), inpainting with a mask you paint
   on the picture, ControlNets (with edge, line-art and pose extraction), reference pictures (style
   or character), and Edit by instruction with Qwen-Image 2.1 (up to 10 reference pictures) or
@@ -73,7 +73,10 @@ https://raw.githubusercontent.com/kanokpan-m/comfortable-vastai/refs/heads/main/
   press: more than "Pictures per job" (8 unless raised) become several jobs. **Variety across
   pictures** makes each picture of a press different: random tags from pools, the extreme seed jumper
   (seeds billions apart), a sweep of CFG, steps, a LoRA's strength and more, a random shape; `{a|b}`
-  picks anew for every picture. **From a picture** loads the settings a picture was made with: Serene
+  picks anew for every picture. When you paste an image with **Ctrl+V**, choose **Load settings** to
+  recover its generation settings or **Start from this image** to use the pixels with your current prompt.
+  If copying stripped the settings, choose the original file in the dialog.
+  **From a picture** loads the settings a picture was made with: Serene
   stamps every picture with its request (a `serene` text chunk), and ComfyUI, A1111, Forge and Civitai
   pictures are read from their workflow or parameters; the model and LoRAs are matched to this
   instance's files. What isn't here is listed with where it can be downloaded (your library, Suggested, the

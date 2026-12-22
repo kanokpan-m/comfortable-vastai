@@ -23,6 +23,7 @@ import ModelThumb from '../components/ModelThumb.vue'
 import ModelPicker from '../components/ModelPicker.vue'
 import SereneTabs from '../components/SereneTabs.vue'
 import SereneViewer from '../components/SereneViewer.vue'
+import SerenePaste from '../components/SerenePaste.vue'
 import PromptBox from '../components/PromptBox.vue'
 import LoraCardDialog from '../components/LoraCardDialog.vue'
 import SereneInstall from '../components/SereneInstall.vue'
@@ -31,7 +32,7 @@ import { cardOf, cardPicture, isIn, putIn, shared, takeOut } from '../lib/loraCa
 import { effectivePrompt, parseTagList, promptText, splitTags, tagKey } from '../lib/prompt'
 import { openRetouch } from '../lib/retouch'
 import { settingsPart } from '../lib/pictureHead'
-import { HANDOVER, pastedPicture, readHandover } from '../lib/handover'
+import { HANDOVER, pastedPicture, pastedSource, readHandover } from '../lib/handover'
 import { fillIn, firstTry, heldInstalls, installRow, installSize, notShown, stillMissing } from '../lib/missing'
 import { openTabs, addTab, duplicateTab, closeTab, restoreTab, renameTab, moveTab, tabLabel, tellApart, isEmptyForm } from '../lib/tabs'
 
@@ -369,12 +370,23 @@ async function takePicture(file, { denoise } = {}) {
   else app.toast('Start picture is in', 'success', `Change is at ${Math.round(f.denoise * 100)}%: how much of it is redrawn.`)
   return ''
 }
+const paste = shallowRef(null)
+const pasteError = ref('')
+function dismissPaste() {
+  paste.value = null
+  pasteError.value = ''
+}
+function startPastedImage() {
+  const file = paste.value.file
+  dismissPaste()
+  takePicture(file)
+}
 function onPaste(e) {
-  if (painter.value || document.querySelector('[role="dialog"][data-state="open"]')) return // a dialog in front has the paste
+  if (e.defaultPrevented || paste.value || painter.value || document.querySelector('[role="dialog"][data-state="open"]')) return
   const file = pastedPicture(e)
   if (!file) return
   e.preventDefault()
-  takePicture(file)
+  paste.value = { file, source: pastedSource(e.clipboardData.getData('text/html'), document.baseURI) }
 }
 function onHandover(e) {
   if (!window.opener || e.source !== window.opener) return // only the window that opened this one
@@ -386,7 +398,7 @@ function onHandover(e) {
   else takePicture(m.file, { denoise: m.denoise }).then((why) => answer(why ? 'refused' : 'taken', why || undefined))
 }
 onMounted(() => { window.addEventListener('paste', onPaste); window.addEventListener('message', onHandover) })
-onUnmounted(() => { window.removeEventListener('paste', onPaste); window.removeEventListener('message', onHandover) })
+onUnmounted(() => { dismissPaste(); window.removeEventListener('paste', onPaste); window.removeEventListener('message', onHandover) })
 function clearImage() {
   f.image = f.mask = ''
   f.edit = false
@@ -581,7 +593,7 @@ async function generate(kind = 'generate') {
 // with Shift it ideates. Not while a picker, the mask painter or the viewer is open.
 onKeyStroke('Enter', (e) => {
   if (!(e.ctrlKey || e.metaKey) || e.altKey || e.repeat) return
-  if (pickers.model || pickers.lora || look.open || painter.value || viewing.value >= 0 || !opts.value || running.value) return
+  if (paste.value || pickers.model || pickers.lora || look.open || painter.value || viewing.value >= 0 || !opts.value || running.value) return
   e.preventDefault()
   generate(e.shiftKey && !f.edit ? 'ideate' : 'generate')
 })
@@ -837,11 +849,14 @@ async function uploadSettings(file) {
   return data
 }
 /** From a picture on this device (`file`), or one in the gallery (`path`: read on the instance, nothing is sent up). */
-async function loadSettings(file, path = '') {
+async function loadSettings(file, path = '', pending = null) {
   if (!file && !path) return
   busy.value = 'settings'
   try {
-    const data = await readSettings(file, path)
+    const data = pending?.source && file === pending.file
+      ? await api.post('serene/settings', pending.source).catch(() => readSettings(file, path))
+      : await readSettings(file, path)
+    if (pending && pending !== paste.value) return // dismissed while reading
     const was = tabs.active
     const from = tabForLoading() ? was : '' // a tab of its own, unless this one has nothing in it yet
     const undo = copyOf(f)
@@ -850,12 +865,17 @@ async function loadSettings(file, path = '') {
     const picture = path ? { name: path.split('/').pop(), view: galleryView(path), url: api.url('gallery/thumb', { path }) }
       : { name: file.name || 'the picture', file, url: URL.createObjectURL(file) }
     loaded.value = { ...picture, path, source: data.source, notes: data.notes || [], undo, from, install: null }
+    if (pending) dismissPaste()
     if (data.missing?.length) {
       loaded.value.install = { state: 'looking', files: [], error: '', missing: data.missing, first: firstTry(data.settings || {}, f), want: data.settings || {} }
       findMissing(loaded.value)
     }
   } catch (e) {
-    app.toast('No settings read', 'error', e.message)
+    if (pending && pending === paste.value) {
+      pasteError.value = /carries no settings/i.test(e.message)
+        ? 'No generation settings found. Copying an image can remove them. Choose the original file or start from the pasted image.'
+        : e.message
+    } else if (!pending) app.toast('No settings read', 'error', e.message)
   } finally {
     busy.value = ''
   }
@@ -1112,7 +1132,7 @@ const tabBar = computed(() => {
 })
 // Alt+1 … Alt+9 show that tab, Alt+T opens a new one, Alt+W closes the one in view (the browser keeps Ctrl+T and Ctrl+W).
 onKeyStroke((e) => e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey && /^(Digit[1-9]|KeyT|KeyW)$/.test(e.code), (e) => {
-  if (app.paletteOpen || pickers.model || pickers.lora || look.open || painter.value || viewing.value >= 0 || e.repeat) return
+  if (paste.value || app.paletteOpen || pickers.model || pickers.lora || look.open || painter.value || viewing.value >= 0 || e.repeat) return
   e.preventDefault()
   if (e.code === 'KeyT') return newTab()
   if (e.code === 'KeyW') return shutTab(tabs.active)
@@ -1886,6 +1906,8 @@ async function setHighvram(on) {
       <template #empty><a class="text-primary underline" href="#/suggested">Find some in Suggested</a></template>
     </ModelPicker>
     <LoraCardDialog v-model:open="look.open" :lora="look.lora" :from="look.from" :current="look.from ? null : lookCurrent" :results="doneTiles" />
+    <SerenePaste v-if="paste" :file="paste.file" :busy="busy" :error="pasteError" :ready="!!opts" :can-image="!!canImage"
+                 @close="dismissPaste" @settings="loadSettings($event, '', paste)" @start="startPastedImage" />
     <MaskStudio v-if="painter" v-bind="painter" @close="painter = null" />
     <SereneViewer v-model:index="viewing" :items="doneTiles" :can-upscale="!!(doneTiles[viewing] && tileFam(doneTiles[viewing])?.img2img)"
                   :can-reference="!!fam?.reference" :can-edit="!!opts?.edit_model" :has-start="!!f.image" @composite="openStudio($event, true)" @keep="keep" @upscale="upscale" @use="use" @settings="useSettings" @look="lookFrom" />
