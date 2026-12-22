@@ -18,7 +18,7 @@ import Tag from '../components/ui/Tag.vue'
 import Bar from '../components/ui/Bar.vue'
 import Toggle from '../components/ui/Toggle.vue'
 import Menu from '../components/ui/Menu.vue'
-import MaskPainter from '../components/MaskPainter.vue'
+import MaskStudio from '../components/MaskStudio.vue'
 import ModelThumb from '../components/ModelThumb.vue'
 import ModelPicker from '../components/ModelPicker.vue'
 import SereneTabs from '../components/SereneTabs.vue'
@@ -388,11 +388,46 @@ function clearImage() {
   f.edit = false
   if (sizeFromImage.value || !f.customSize) setAspect(f.aspect)
 }
-const painter = ref(false)
-const maskPreview = ref('')
-async function maskDone({ blob, preview }) {
-  const name = await send(new File([blob], 'mask.png', { type: 'image/png' }), 'mask')
-  if (name) { f.mask = name; maskPreview.value = preview }
+const painter = shallowRef(null)
+function openStudio(tile = null, mix = false) {
+  // A result may belong to a different tab, or the current tab may have changed source.
+  const req = tile?.job.req
+  const image = req?.image || f.image
+  if (!image) return
+  const mask = req?.image ? req.mask : f.mask
+  const tab = tabs.active
+  const matching = doneTiles.value.filter(t => t.job.req?.image === image && t.key !== tile?.key)
+  const candidates = (tile ? [tile, ...matching] : matching).map(t => ({ url: t.url, label: t.file.filename }))
+  const key = name => JSON.stringify([location.pathname, image, name])
+  viewing.value = -1
+  painter.value = {
+    source: src(image), mask: mask ? src(mask) : '', maskKey: mask ? key(mask) : '',
+    candidates, startMix: mix,
+    apply: async (blob) => {
+      const name = await uploadPicture(blob, 'serene-mask.png')
+      // Applying a historical result must never overwrite an unrelated start picture.
+      if (tabs.active !== tab || f.image !== image || (tile && (mask || '') !== f.mask)) {
+        copyTab().name = 'Inpaint'
+        f.image = image
+        f.edit = false
+        sizeFrom(src(image))
+      }
+      f.mask = name
+      open.tools = true
+      app.toast('Mask applied', 'success')
+      return key(name)
+    },
+    useComposite: async (blob) => {
+      const name = await uploadPicture(blob, 'serene-composite.png')
+      previews[name] = URL.createObjectURL(blob)
+      copyTab().name = 'Composite'
+      f.image = name
+      f.mask = ''
+      f.edit = false
+      sizeFrom(previews[name])
+      open.tools = true
+    },
+  }
 }
 async function addControl(file) {
   if (!file) return
@@ -480,7 +515,7 @@ function request() {
     steps: f.steps || undefined, cfg: f.cfg ?? undefined, sampler: f.sampler || undefined, scheduler: f.scheduler || undefined,
     seed: f.randomSeed ? undefined : Number(f.seed) || 0, edit: f.edit, modifiers: modifiers(),
   }
-  if (f.image && canImage.value) Object.assign(r, { image: f.image, mask: f.mask || undefined, denoise: Number(f.denoise) })
+  if (f.image && canImage.value) Object.assign(r, { image: f.image, mask: f.mask || undefined, mask_grow: f.mask ? 0 : undefined, denoise: Number(f.denoise) })
   if (fam.value?.control && usedControls.value.length) r.controls = usedControls.value
   if (fam.value?.reference && f.references.length) Object.assign(r, { references: f.references, reference_strength: Number(f.referenceStrength) })
   if (detailUsed.value) {
@@ -1065,6 +1100,7 @@ const turboNew = computed(() => {
   return prev ? Math.max(0, (t.made || 0) - (prev.made || 0)) : null
 })
 const tileMenu = (t) => [
+  (t.job.req?.image || f.image) && { label: 'Paint composite', icon: Brush, onSelect: () => openStudio(t, true) },
   t.job.draft && { label: 'Keep (full quality)', icon: Check, onSelect: () => keep(t) },
   !t.job.draft && { label: 'Retouch (new tab)', icon: Wand2, onSelect: () => openRetouch({ view: t.file.view }) },
   tileFam(t)?.img2img && !t.job.draft && { label: 'Upscale ×1.5', icon: Maximize2, onSelect: () => upscale(t, 1.5) },
@@ -1444,7 +1480,7 @@ async function setHighvram(on) {
                 <div v-else class="flex gap-3">
                   <label class="relative flex size-24 shrink-0 cursor-pointer items-center justify-center overflow-hidden rounded-lg border border-dashed border-subtle bg-panel hover:border-border">
                     <img v-if="f.image" :src="src(f.image)" alt="" class="size-full object-cover" />
-                    <img v-if="f.image && f.mask && maskPreview" :src="maskPreview" alt="" class="absolute inset-0 size-full object-cover opacity-60 mix-blend-screen" />
+                    <img v-if="f.image && f.mask" :src="src(f.mask)" alt="" class="absolute inset-0 size-full object-cover opacity-60 mix-blend-screen" />
                     <ImagePlus v-if="!f.image" class="size-6 text-fg2" />
                     <span v-if="busy === 'image' || busy === 'mask'" class="absolute inset-0 flex items-center justify-center bg-overlay"><LoaderCircle class="size-5 animate-spin" /></span>
                     <input type="file" class="sr-only" accept="image/*" @change="setImage($event.target.files[0])" />
@@ -1455,7 +1491,8 @@ async function setHighvram(on) {
                       <span class="w-9 text-right tabular">{{ Math.round(f.denoise * 100) }}%</span>
                     </label>
                     <div class="flex flex-wrap gap-1.5">
-                      <Btn size="sm" :variant="f.mask ? 'primary' : 'secondary'" @click="painter = true"><Brush class="size-3.5" /> {{ f.mask ? 'Repaint mask' : 'Paint a mask' }}</Btn>
+                      <Btn size="sm" :variant="f.mask ? 'primary' : 'secondary'" @click="openStudio()"><Brush class="size-3.5" /> {{ f.mask ? 'Edit mask' : 'Paint a mask' }}</Btn>
+                      <Btn size="sm" @click="openStudio(null,true)"><Layers class="size-3.5" /> Composite</Btn>
                       <Btn v-if="f.mask" size="sm" variant="ghost" @click="f.mask = ''">No mask</Btn>
                       <Btn size="sm" title="Fix parts of it at full detail in a new tab: each part is enlarged, redrawn and blended back" @click="openRetouch({ view: inputView(f.image) })"><Wand2 class="size-3.5" /> Retouch</Btn>
                       <Btn size="sm" variant="ghost" @click="clearImage"><Trash2 class="size-3.5" /> Remove</Btn>
@@ -1811,8 +1848,8 @@ async function setHighvram(on) {
       <template #empty><a class="text-primary underline" href="#/suggested">Find some in Suggested</a></template>
     </ModelPicker>
     <LoraCardDialog v-model:open="look.open" :lora="look.lora" :from="look.from" :current="look.from ? null : lookCurrent" :results="doneTiles" />
-    <MaskPainter v-model:open="painter" :src="f.image ? src(f.image) : ''" @done="maskDone" />
+    <MaskStudio v-if="painter" v-bind="painter" @close="painter = null" />
     <SereneViewer v-model:index="viewing" :items="doneTiles" :can-upscale="!!(doneTiles[viewing] && tileFam(doneTiles[viewing])?.img2img)"
-                  :can-reference="!!fam?.reference" :can-edit="!!opts?.edit_model" @keep="keep" @upscale="upscale" @use="use" @settings="useSettings" @look="lookFrom" />
+                  :can-reference="!!fam?.reference" :can-edit="!!opts?.edit_model" :has-start="!!f.image" @composite="openStudio($event, true)" @keep="keep" @upscale="upscale" @use="use" @settings="useSettings" @look="lookFrom" />
   </div>
 </template>

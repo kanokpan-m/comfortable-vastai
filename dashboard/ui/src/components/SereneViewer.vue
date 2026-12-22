@@ -15,8 +15,9 @@ const props = defineProps({
   canUpscale: Boolean,
   canReference: Boolean,
   canEdit: Boolean,
+  hasStart: Boolean,
 })
-const emit = defineEmits(['keep', 'upscale', 'use', 'settings', 'look'])
+const emit = defineEmits(['keep', 'upscale', 'use', 'settings', 'look', 'composite'])
 const app = useApp()
 const open = computed({ get: () => index.value >= 0, set: (v) => { if (!v) index.value = -1 } })
 const it = computed(() => props.items[index.value])
@@ -50,6 +51,7 @@ const KIND = { ideate: 'idea', keep: 'kept', upscale: 'upscaled', generate: '' }
           <p class="mt-1 text-xs text-fg2 tabular">{{ job.width }} × {{ job.height }}<template v-if="job.seed != null"> · seed {{ job.seed }}</template></p>
 
           <div class="mt-3 grid grid-cols-2 gap-2">
+            <Btn v-if="job.req?.image || hasStart" class="col-span-2" @click="emit('composite', it)"><Layers class="size-4" /> Paint composite</Btn>
             <Btn v-if="job.draft" variant="primary" class="col-span-2" @click="emit('keep', it)"><Check class="size-4" /> Keep: make it full quality</Btn>
             <template v-if="canUpscale && !job.draft">
               <Btn :variant="job.kind === 'upscale' ? 'secondary' : 'primary'" @click="emit('upscale', it, 1.5)"><Maximize2 class="size-4" /> Upscale ×1.5</Btn>
